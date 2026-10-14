@@ -7,7 +7,6 @@ import ctypes
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,18 @@ from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from ...process_output import decode_human_output
+from ...process_supervision import (
+    ProcessContainment as _InvocationContainment,
+)
+from ...process_supervision import (
+    SingleProcessContainment as _SingleProcessContainment,
+)
+from ...process_supervision import (
+    contain_process as _shared_contain_process,
+)
+from ...process_supervision import (
+    containment_popen_options,
+)
 
 FINALIZATION_SECONDS = 5.0
 CLEANUP_SECONDS = 10.0
@@ -933,165 +944,6 @@ class _StartObserverWorker:
             self.done.set()
 
 
-class _InvocationContainment:
-    def terminate(self) -> str:
-        raise NotImplementedError
-
-    def active(self) -> bool:
-        raise NotImplementedError
-
-    def close(self) -> None:
-        pass
-
-
-class _PosixProcessGroup(_InvocationContainment):
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        self.process = process
-        self.pgid = process.pid
-        self.killed = False
-
-    def terminate(self) -> str:
-        try:
-            os.killpg(self.pgid, signal.SIGTERM if not self.killed else signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.killed = True
-        return "posix-process-group"
-
-    def active(self) -> bool:
-        try:
-            os.killpg(self.pgid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
-
-
-if os.name == "nt":
-
-    class _BasicLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_longlong),
-            ("PerJobUserTimeLimit", ctypes.c_longlong),
-            ("LimitFlags", ctypes.c_uint32),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", ctypes.c_uint32),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", ctypes.c_uint32),
-            ("SchedulingClass", ctypes.c_uint32),
-        ]
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_ulonglong)
-            for name in (
-                "ReadOperationCount",
-                "WriteOperationCount",
-                "OtherOperationCount",
-                "ReadTransferCount",
-                "WriteTransferCount",
-                "OtherTransferCount",
-            )
-        ]
-
-    class _ExtendedLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _BasicLimitInformation),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    class _BasicAccountingInformation(ctypes.Structure):
-        _fields_ = [
-            ("TotalUserTime", ctypes.c_longlong),
-            ("TotalKernelTime", ctypes.c_longlong),
-            ("ThisPeriodTotalUserTime", ctypes.c_longlong),
-            ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
-            ("TotalPageFaultCount", ctypes.c_uint32),
-            ("TotalProcesses", ctypes.c_uint32),
-            ("ActiveProcesses", ctypes.c_uint32),
-            ("TotalTerminatedProcesses", ctypes.c_uint32),
-        ]
-
-
-class _WindowsJob(_InvocationContainment):
-    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        kernel32 = _windows_kernel32()
-        self.kernel32 = kernel32
-        self.handle = kernel32.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            info = _ExtendedLimitInformation()
-            info.BasicLimitInformation.LimitFlags = (
-                self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            )
-            if not kernel32.SetInformationJobObject(
-                self.handle,
-                self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                ctypes.byref(info),
-                ctypes.sizeof(info),
-            ):
-                raise ctypes.WinError(ctypes.get_last_error())
-            if not kernel32.AssignProcessToJobObject(
-                self.handle,
-                ctypes.c_void_p(int(process._handle)),  # type: ignore[attr-defined]
-            ):
-                raise ctypes.WinError(ctypes.get_last_error())
-            _resume_windows_process(process.pid)
-        except BaseException:
-            # If assignment succeeded, kill-on-close contains a later setup
-            # failure. Otherwise the caller kills the still-suspended process.
-            self.close()
-            raise
-
-    def terminate(self) -> str:
-        if self.handle and not self.kernel32.TerminateJobObject(self.handle, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return "windows-job-object"
-
-    def active(self) -> bool:
-        if not self.handle:
-            return False
-        info = _BasicAccountingInformation()
-        if not self.kernel32.QueryInformationJobObject(
-            self.handle,
-            1,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-            None,
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return bool(info.ActiveProcesses)
-
-    def close(self) -> None:
-        if self.handle:
-            self.kernel32.CloseHandle(self.handle)
-            self.handle = None
-
-
-class _SingleProcessContainment(_InvocationContainment):
-    """Compatibility containment for test doubles that are not real Popen objects."""
-
-    def __init__(self, process: object) -> None:
-        self.process = process
-
-    def terminate(self) -> str:
-        self.process.kill()  # type: ignore[attr-defined]
-        return "single-process-fallback"
-
-    def active(self) -> bool:
-        return getattr(self.process, "returncode", None) is None
-
-
 class SubprocessCodexRunner:
     def __init__(self, *, monotonic: Callable[[], float] | None = None) -> None:
         self._monotonic = monotonic or time.monotonic
@@ -1138,12 +990,7 @@ class SubprocessCodexRunner:
             "stderr": subprocess.PIPE,
             "shell": False,
         }
-        if os.name == "nt":
-            popen_options["creationflags"] = getattr(
-                subprocess, "CREATE_SUSPENDED", 0x4
-            )
-        else:
-            popen_options["start_new_session"] = True
+        popen_options.update(containment_popen_options())
         launched_at = self._monotonic()
         deadline = None if timeout_seconds is None else launched_at + timeout_seconds
         try:
@@ -2258,13 +2105,7 @@ def _evidence(
 
 
 def _contain_process(process: subprocess.Popen[bytes]) -> _InvocationContainment:
-    if not hasattr(process, "pid"):
-        return _SingleProcessContainment(process)
-    if os.name == "nt":
-        if not hasattr(process, "_handle"):
-            return _SingleProcessContainment(process)
-        return _WindowsJob(process)
-    return _PosixProcessGroup(process)
+    return _shared_contain_process(process)
 
 
 def _open_native_capture(path: Path | None) -> BinaryIO | None:
@@ -2380,45 +2221,6 @@ def _request_capture_aborts(
     return succeeded
 
 
-def _resume_windows_process(pid: int) -> None:
-    kernel32 = _windows_kernel32()
-
-    class ThreadEntry(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", ctypes.c_uint32),
-            ("cntUsage", ctypes.c_uint32),
-            ("th32ThreadID", ctypes.c_uint32),
-            ("th32OwnerProcessID", ctypes.c_uint32),
-            ("tpBasePri", ctypes.c_long),
-            ("tpDeltaPri", ctypes.c_long),
-            ("dwFlags", ctypes.c_uint32),
-        ]
-
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)
-    invalid = ctypes.c_void_p(-1).value
-    if snapshot == invalid:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        entry = ThreadEntry()
-        entry.dwSize = ctypes.sizeof(entry)
-        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
-        while found:
-            if entry.th32OwnerProcessID == pid:
-                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)
-                if not thread:
-                    raise ctypes.WinError(ctypes.get_last_error())
-                try:
-                    if kernel32.ResumeThread(thread) == 0xFFFFFFFF:
-                        raise ctypes.WinError(ctypes.get_last_error())
-                finally:
-                    kernel32.CloseHandle(thread)
-                return
-            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
-        raise RuntimeError("Could not find the suspended Codex process thread.")
-    finally:
-        kernel32.CloseHandle(snapshot)
-
-
 def _cancel_blocked_windows_thread(thread: threading.Thread) -> bool:
     if os.name != "nt" or thread.native_id is None:
         return os.name != "nt"
@@ -2458,39 +2260,10 @@ def _cancel_windows_descriptor_io(descriptor: int | None) -> bool:
 def _windows_kernel32():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     void_p = ctypes.c_void_p
-    kernel32.CreateJobObjectW.argtypes = (void_p, ctypes.c_wchar_p)
-    kernel32.CreateJobObjectW.restype = void_p
-    kernel32.SetInformationJobObject.argtypes = (
-        void_p,
-        ctypes.c_int,
-        void_p,
-        ctypes.c_uint32,
-    )
-    kernel32.SetInformationJobObject.restype = ctypes.c_int
-    kernel32.AssignProcessToJobObject.argtypes = (void_p, void_p)
-    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-    kernel32.TerminateJobObject.argtypes = (void_p, ctypes.c_uint32)
-    kernel32.TerminateJobObject.restype = ctypes.c_int
-    kernel32.QueryInformationJobObject.argtypes = (
-        void_p,
-        ctypes.c_int,
-        void_p,
-        ctypes.c_uint32,
-        void_p,
-    )
-    kernel32.QueryInformationJobObject.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = (void_p,)
     kernel32.CloseHandle.restype = ctypes.c_int
-    kernel32.CreateToolhelp32Snapshot.argtypes = (ctypes.c_uint32, ctypes.c_uint32)
-    kernel32.CreateToolhelp32Snapshot.restype = void_p
-    kernel32.Thread32First.argtypes = (void_p, void_p)
-    kernel32.Thread32First.restype = ctypes.c_int
-    kernel32.Thread32Next.argtypes = (void_p, void_p)
-    kernel32.Thread32Next.restype = ctypes.c_int
     kernel32.OpenThread.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     kernel32.OpenThread.restype = void_p
-    kernel32.ResumeThread.argtypes = (void_p,)
-    kernel32.ResumeThread.restype = ctypes.c_uint32
     kernel32.CancelSynchronousIo.argtypes = (void_p,)
     kernel32.CancelSynchronousIo.restype = ctypes.c_int
     kernel32.CancelIoEx.argtypes = (void_p, void_p)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,6 +30,10 @@ from .models import (
 )
 from .persistence import atomic_write_json, format_timestamp
 from .process_output import decode_human_output
+from .process_supervision import (
+    OwnedProcessResult,
+    run_owned_process,
+)
 from .resolved_config import config_from_resolved_run_policy
 from .run_ownership import RunOwnership
 from .runs import (
@@ -58,6 +61,9 @@ class VerificationError(RunError):
 class VerificationErrorKind(StrEnum):
     EXECUTABLE_UNAVAILABLE = "EXECUTABLE_UNAVAILABLE"
     PROCESS_START_FAILED = "PROCESS_START_FAILED"
+    PROCESS_SUPERVISION_FAILED = "PROCESS_SUPERVISION_FAILED"
+    CLEANUP_UNCERTAIN = "CLEANUP_UNCERTAIN"
+    NOT_RUN_AFTER_INFRASTRUCTURE_ERROR = "NOT_RUN_AFTER_INFRASTRUCTURE_ERROR"
     TIMEOUT = "TIMEOUT"
 
 
@@ -203,6 +209,20 @@ class VerificationProcessTimedOut(TimeoutError):
         self.result = result
 
 
+@dataclass(frozen=True)
+class VerificationProcessInfrastructureFailure:
+    stdout: str
+    stderr: str
+    message: str
+    cleanup_confirmed: bool
+
+
+class VerificationProcessInfrastructureFailed(RuntimeError):
+    def __init__(self, result: VerificationProcessInfrastructureFailure):
+        super().__init__(result.message)
+        self.result = result
+
+
 class VerificationProcessRunner(Protocol):
     def run(
         self,
@@ -213,34 +233,55 @@ class VerificationProcessRunner(Protocol):
 
 
 class SubprocessVerificationRunner:
+    def __init__(
+        self,
+        *,
+        supervisor: Callable[..., OwnedProcessResult] = run_owned_process,
+    ) -> None:
+        self._supervisor = supervisor
+
     def run(
         self,
         command: VerificationProcessCommand,
         *,
         timeout_seconds: float | None,
     ) -> VerificationProcessResult:
-        try:
-            process = subprocess.run(
-                command.argv,
-                cwd=command.cwd,
-                check=False,
-                capture_output=True,
-                text=False,
-                timeout=timeout_seconds,
-                shell=False,
+        process = self._supervisor(
+            command.argv,
+            cwd=command.cwd,
+            timeout_seconds=timeout_seconds,
+        )
+        stdout = decode_human_output(process.stdout)
+        stderr = decode_human_output(process.stderr)
+        cleanup_confirmed = bool(
+            process.cleanup.tree_termination_confirmed
+            and process.cleanup.output_drained
+        )
+        if process.infrastructure_error is not None or not cleanup_confirmed:
+            detail = process.infrastructure_error or (
+                "verification process cleanup could not be confirmed"
             )
-        except subprocess.TimeoutExpired as error:
+            raise VerificationProcessInfrastructureFailed(
+                VerificationProcessInfrastructureFailure(
+                    stdout=stdout,
+                    stderr=stderr,
+                    message=detail,
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+            )
+        if process.timed_out:
             raise VerificationProcessTimedOut(
                 VerificationProcessTimeout(
-                    stdout=_process_text(error.stdout),
-                    stderr=_process_text(error.stderr),
+                    stdout=stdout,
+                    stderr=stderr,
                     timeout_seconds=float(timeout_seconds or 0),
                 )
-            ) from error
+            )
+        assert process.returncode is not None
         return VerificationProcessResult(
             returncode=process.returncode,
-            stdout=decode_human_output(process.stdout),
-            stderr=decode_human_output(process.stderr),
+            stdout=stdout,
+            stderr=stderr,
         )
 
 
@@ -646,16 +687,28 @@ def _run_round(
 ) -> VerificationRound:
     started = _utcnow(clock)
     runner = process_runner or SubprocessVerificationRunner()
-    commands_result = tuple(
-        _run_command(
+    command_results: list[VerificationCommandResult] = []
+    for index, command in enumerate(commands):
+        command_result = _run_command(
             command,
             cwd,
             runner,
             clock,
             artifact_layout=artifact_layout,
         )
-        for command in commands
-    )
+        command_results.append(command_result)
+        if command_result.errored:
+            command_results.extend(
+                _not_run_command(
+                    remaining,
+                    cwd,
+                    preceding_gate=command.name,
+                    clock=clock,
+                )
+                for remaining in commands[index + 1 :]
+            )
+            break
+    commands_result = tuple(command_results)
     violations = _after_violations(repository, before_snapshot)
     ended = _utcnow(clock)
     result = VerificationRound(
@@ -757,7 +810,12 @@ def _round_process_started(
 ) -> bool:
     return any(
         command.status != VerificationStatus.ERROR
-        or command.error_kind == VerificationErrorKind.TIMEOUT
+        or command.error_kind
+        in {
+            VerificationErrorKind.TIMEOUT,
+            VerificationErrorKind.PROCESS_SUPERVISION_FAILED,
+            VerificationErrorKind.CLEANUP_UNCERTAIN,
+        }
         for command in commands
     )
 
@@ -794,6 +852,23 @@ def _run_command(
             cwd,
             started,
             VerificationErrorKind.TIMEOUT,
+            str(error),
+            clock,
+            stdout=error.result.stdout,
+            stderr=error.result.stderr,
+        )
+    except VerificationProcessInfrastructureFailed as error:
+        artifact_layout.revalidate()
+        kind = (
+            VerificationErrorKind.PROCESS_SUPERVISION_FAILED
+            if error.result.cleanup_confirmed
+            else VerificationErrorKind.CLEANUP_UNCERTAIN
+        )
+        return _command_error(
+            command,
+            cwd,
+            started,
+            kind,
             str(error),
             clock,
             stdout=error.result.stdout,
@@ -850,6 +925,30 @@ def _command_error(
         stderr,
         kind,
         message,
+    )
+
+
+def _not_run_command(
+    command: VerificationCommand,
+    cwd: Path,
+    *,
+    preceding_gate: str,
+    clock: Callable[[], datetime] | None,
+) -> VerificationCommandResult:
+    now = _utcnow(clock)
+    return VerificationCommandResult(
+        command.name,
+        command.argv,
+        cwd,
+        format_timestamp(now),
+        format_timestamp(now),
+        0.0,
+        VerificationStatus.ERROR,
+        None,
+        "",
+        "",
+        VerificationErrorKind.NOT_RUN_AFTER_INFRASTRUCTURE_ERROR,
+        f"Gate was not run after infrastructure error in {preceding_gate}.",
     )
 
 
@@ -974,12 +1073,6 @@ def _excerpt(value: str, limit: int = 4000) -> str:
     return value if len(value) <= limit else value[:limit] + "\n... <truncated>"
 
 
-def _process_text(value: bytes | str | None) -> str:
-    if value is None:
-        return ""
-    return decode_human_output(value) if isinstance(value, bytes) else value
-
-
 def _utcnow(clock: Callable[[], datetime] | None) -> datetime:
     value = datetime.now(UTC) if clock is None else clock()
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
@@ -992,6 +1085,8 @@ __all__ = [
     "VerificationErrorKind",
     "VerificationFailure",
     "VerificationProcessCommand",
+    "VerificationProcessInfrastructureFailed",
+    "VerificationProcessInfrastructureFailure",
     "VerificationProcessResult",
     "VerificationProcessRunner",
     "VerificationProcessTimedOut",
