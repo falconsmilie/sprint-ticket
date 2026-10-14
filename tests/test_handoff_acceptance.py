@@ -69,8 +69,10 @@ def _attempt(
     )
 
 
-def _passing_policy() -> HandoffPolicyRequest:
-    workspace = _workspace()
+def _passing_policy(
+    workspace: WorkspaceSnapshot | None = None,
+) -> HandoffPolicyRequest:
+    workspace = _workspace() if workspace is None else workspace
     fingerprint = workspace.fingerprint
     attempts = (
         _attempt(
@@ -123,6 +125,26 @@ def _passing_policy() -> HandoffPolicyRequest:
 
 def test_complete_current_handoff_policy_is_accepted():
     assert evaluate_handoff_policy(_passing_policy()) is None
+
+
+def test_handoff_rejects_evidence_after_untracked_executable_mode_change():
+    content_hash = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
+    reviewed = _workspace(
+        untracked_paths=("script.sh",),
+        untracked_file_hashes=(("script.sh", content_hash),),
+        untracked_file_modes=(("script.sh", "100644"),),
+    )
+    request = _passing_policy(reviewed)
+    current = replace(
+        reviewed,
+        untracked_file_modes=(("script.sh", "100755"),),
+    )
+
+    problem = evaluate_handoff_policy(replace(request, workspace=current))
+
+    assert problem is not None
+    assert problem.stop_category is StopCategory.SAFETY_VIOLATION
+    assert "no longer matches the completed writable attempt" in problem.reason
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,15 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _GIT_OBJECT_RE = re.compile(r"[0-9a-fA-F]{40,64}")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _WORKSPACE_SNAPSHOT_FORMAT = "ticket_automation.workspace_snapshot"
-_WORKSPACE_SNAPSHOT_SCHEMA_VERSION = 1
+_WORKSPACE_SNAPSHOT_SCHEMA_VERSION = 2
+MAX_UNTRACKED_FILE_BYTES = 64 * 1024 * 1024
+_REGULAR_FILE_MODE = "100644"
+_EXECUTABLE_FILE_MODE = "100755"
+_SYMBOLIC_LINK_MODE = "120000"
+_WINDOWS_STAT_MODES = os.name == "nt"
+_GIT_ENTRY_MODES = frozenset(
+    {_REGULAR_FILE_MODE, _EXECUTABLE_FILE_MODE, _SYMBOLIC_LINK_MODE}
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +50,7 @@ class WorkspaceSnapshot:
     environment_roots: tuple[str, ...]
     inspection_complete: bool
     inspection_errors: tuple[str, ...] = ()
+    untracked_file_modes: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         errors = set(self.inspection_errors)
@@ -79,6 +89,16 @@ class WorkspaceSnapshot:
                     f"untracked-content:{canonical_path}: invalid SHA-256 digest"
                 )
         object.__setattr__(self, "untracked_file_hashes", tuple(sorted(hashes.items())))
+        modes: dict[str, str] = {}
+        for path, git_mode in self.untracked_file_modes:
+            canonical_path = _canonical_path(path)
+            previous = modes.get(canonical_path)
+            if previous is not None and previous != git_mode:
+                errors.add("untracked-mode: conflicting modes for " + canonical_path)
+            modes[canonical_path] = git_mode
+            if git_mode not in _GIT_ENTRY_MODES:
+                errors.add(f"untracked-mode:{canonical_path}: invalid Git entry mode")
+        object.__setattr__(self, "untracked_file_modes", tuple(sorted(modes.items())))
         object.__setattr__(
             self,
             "environment_roots",
@@ -96,6 +116,10 @@ class WorkspaceSnapshot:
             errors.add(
                 "untracked-content: paths and content hashes do not describe "
                 "the same files"
+            )
+        if set(self.untracked_paths) != set(modes):
+            errors.add(
+                "untracked-mode: paths and Git modes do not describe the same files"
             )
         sorted_errors = tuple(sorted(errors))
         object.__setattr__(self, "inspection_errors", sorted_errors)
@@ -144,6 +168,9 @@ class WorkspaceSnapshot:
             "untracked_file_hashes": [
                 [path, content_hash]
                 for path, content_hash in self.untracked_file_hashes
+            ],
+            "untracked_file_modes": [
+                [path, git_mode] for path, git_mode in self.untracked_file_modes
             ],
             "untracked_paths": list(self.untracked_paths),
         }
@@ -217,23 +244,26 @@ def capture_workspace_snapshot(
 
     untracked_paths: tuple[str, ...] = ()
     untracked_file_hashes: tuple[tuple[str, str], ...] = ()
+    untracked_file_modes: tuple[tuple[str, str], ...] = ()
     try:
         untracked_paths = git_repository.untracked_files()
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"untracked-paths: {error}")
     else:
         hashes: list[tuple[str, str]] = []
+        modes: list[tuple[str, str]] = []
         for relative_path in sorted(untracked_paths):
             try:
-                hashes.append(
-                    (
-                        relative_path,
-                        _file_sha256(repository_path / relative_path),
-                    )
+                git_mode, content_hash = _untracked_entry_identity(
+                    repository_path / relative_path,
+                    maximum_bytes=MAX_UNTRACKED_FILE_BYTES,
                 )
+                hashes.append((relative_path, content_hash))
+                modes.append((relative_path, git_mode))
             except (OSError, ValueError) as error:
                 errors.append(f"untracked-content:{relative_path}: {error}")
         untracked_file_hashes = tuple(hashes)
+        untracked_file_modes = tuple(modes)
 
     environment_roots: tuple[str, ...] = ()
     try:
@@ -259,6 +289,7 @@ def capture_workspace_snapshot(
         tracked_diff_sha256=tracked_diff_sha256,
         untracked_paths=untracked_paths,
         untracked_file_hashes=untracked_file_hashes,
+        untracked_file_modes=untracked_file_modes,
         environment_roots=environment_roots,
         inspection_complete=not errors,
         inspection_errors=tuple(errors),
@@ -351,6 +382,18 @@ def compare_workspace_snapshots(
                 "unchanged",
                 "changed",
                 "Untracked file content changed.",
+            )
+        )
+    expected_modes = dict(expected.untracked_file_modes)
+    current_modes = dict(current.untracked_file_modes)
+    shared_mode_paths = set(expected_modes) & set(current_modes)
+    if any(expected_modes[path] != current_modes[path] for path in shared_mode_paths):
+        changes.append(
+            _change(
+                "untracked-mode",
+                "unchanged",
+                "changed",
+                "Untracked file type or executable mode changed.",
             )
         )
     if expected.environment_roots != current.environment_roots:
@@ -446,12 +489,162 @@ def workspace_safety_changes(
     return tuple(changes)
 
 
-def _file_sha256(path: Path) -> str:
+def _untracked_entry_identity(
+    path: Path,
+    *,
+    maximum_bytes: int,
+) -> tuple[str, str]:
+    initial = path.lstat()
+    if stat.S_ISLNK(initial.st_mode):
+        link_target = os.readlink(path)
+        target_bytes = (
+            link_target if isinstance(link_target, bytes) else os.fsencode(link_target)
+        )
+        final = path.lstat()
+        if not stat.S_ISLNK(final.st_mode) or not _same_entry_state(initial, final):
+            raise OSError("Untracked symbolic link changed while it was inspected.")
+        return _SYMBOLIC_LINK_MODE, _sha256(target_bytes)
+
+    _validate_regular_entry(initial, maximum_bytes=maximum_bytes)
+    git_mode = _git_regular_file_mode(initial)
+    return git_mode, _regular_file_sha256(
+        path,
+        initial=initial,
+        maximum_bytes=maximum_bytes,
+    )
+
+
+def _regular_file_sha256(
+    path: Path,
+    *,
+    initial: os.stat_result,
+    maximum_bytes: int,
+) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as file_handle:
-        for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+        _validate_regular_entry(opened, maximum_bytes=maximum_bytes)
+        _validate_regular_entry(current, maximum_bytes=maximum_bytes)
+        if not (
+            _same_identity(initial, opened)
+            and _same_identity(opened, current)
+            and _same_file_content_state(initial, opened)
+            and _same_file_content_state(opened, current)
+            and _same_entry_state(initial, current)
+        ):
+            raise OSError("Untracked regular file changed before it could be read.")
+
+        observed = 0
+        while True:
+            chunk = os.read(descriptor, min(1024 * 1024, maximum_bytes - observed + 1))
+            if not chunk:
+                break
             digest.update(chunk)
-    return digest.hexdigest()
+            observed += len(chunk)
+            if observed > maximum_bytes:
+                raise OSError(
+                    "Untracked regular file exceeds the "
+                    f"{maximum_bytes}-byte size limit."
+                )
+
+        final = os.fstat(descriptor)
+        final_entry = path.lstat()
+        _validate_regular_entry(final, maximum_bytes=maximum_bytes)
+        _validate_regular_entry(final_entry, maximum_bytes=maximum_bytes)
+        if not (
+            _same_identity(opened, final)
+            and _same_identity(final, final_entry)
+            and _same_file_content_state(opened, final)
+            and _same_file_content_state(final, final_entry)
+            and _same_entry_state(initial, final_entry)
+            and (opened.st_nlink, opened.st_ctime_ns)
+            == (final.st_nlink, final.st_ctime_ns)
+            and final.st_size == observed
+        ):
+            raise OSError("Untracked regular file changed while it was being read.")
+        return digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def _validate_regular_entry(
+    details: os.stat_result,
+    *,
+    maximum_bytes: int,
+) -> None:
+    if not stat.S_ISREG(details.st_mode) or _is_reparse_point(details):
+        raise ValueError(
+            "Untracked entry is a reparse point or unsupported file type; "
+            "expected a regular file or symbolic link."
+        )
+    if details.st_size > maximum_bytes:
+        raise ValueError(
+            f"Untracked regular file exceeds the {maximum_bytes}-byte size limit."
+        )
+
+
+def _is_reparse_point(details: os.stat_result) -> bool:
+    attributes = getattr(details, "st_file_attributes", 0) or 0
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def _git_regular_file_mode(details: os.stat_result) -> str:
+    if not _WINDOWS_STAT_MODES and details.st_mode & stat.S_IXUSR:
+        return _EXECUTABLE_FILE_MODE
+    return _REGULAR_FILE_MODE
+
+
+def _stable_stat_mode(details: os.stat_result) -> int:
+    if _WINDOWS_STAT_MODES and stat.S_ISREG(details.st_mode):
+        return stat.S_IFREG
+    return details.st_mode
+
+
+def _same_entry_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev,
+        left.st_ino,
+        _stable_stat_mode(left),
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+        left.st_ctime_ns,
+    ) == (
+        right.st_dev,
+        right.st_ino,
+        _stable_stat_mode(right),
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+        right.st_ctime_ns,
+    )
+
+
+def _same_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _same_file_content_state(
+    left: os.stat_result,
+    right: os.stat_result,
+) -> bool:
+    return (
+        _stable_stat_mode(left),
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+    ) == (
+        _stable_stat_mode(right),
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+    )
 
 
 def _sha256(value: bytes) -> str:
@@ -508,6 +701,7 @@ def _change(
 
 
 __all__ = [
+    "MAX_UNTRACKED_FILE_BYTES",
     "WorkspaceChange",
     "WorkspaceSnapshot",
     "capture_workspace_snapshot",

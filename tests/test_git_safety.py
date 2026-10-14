@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
 from tests.helpers import GIT, create_git_repo, run_git
+from ticket_automation import git_safety as git_safety_module
 from ticket_automation.git import GitCommandError, GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
 from ticket_automation.workspace_guard import WorkspaceEnvironmentSnapshot
@@ -66,6 +69,348 @@ def test_untracked_content_change_changes_fingerprint(tmp_path):
 
     assert before.fingerprint != after.fingerprint
     assert {change.name for change in before.compare(after)} == {"untracked-content"}
+
+
+def test_untracked_executable_mode_change_changes_fingerprint(
+    monkeypatch,
+    tmp_path,
+):
+    """Exercise POSIX mode semantics through a controlled filesystem seam."""
+
+    monkeypatch.setattr(git_safety_module, "_WINDOWS_STAT_MODES", False)
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    untracked = repository.path / "script.sh"
+    untracked.write_text("#!/bin/sh\n", encoding="utf-8")
+    original_lstat = type(untracked).lstat
+    original_fstat = os.fstat
+    executable = False
+
+    class StatWithMode:
+        def __init__(self, details, mode):
+            self._details = details
+            self.st_mode = mode
+
+        def __getattr__(self, name):
+            return getattr(self._details, name)
+
+    def with_current_mode(details):
+        mode = details.st_mode
+        if executable:
+            mode |= stat.S_IXUSR
+        else:
+            mode &= ~stat.S_IXUSR
+        return StatWithMode(details, mode)
+
+    def controlled_lstat(path):
+        details = original_lstat(path)
+        if path == untracked:
+            return with_current_mode(details)
+        return details
+
+    def controlled_fstat(descriptor):
+        return with_current_mode(original_fstat(descriptor))
+
+    monkeypatch.setattr(type(untracked), "lstat", controlled_lstat)
+    monkeypatch.setattr(os, "fstat", controlled_fstat)
+    before = WorkspaceSnapshot.capture(repository)
+    executable = True
+    after = WorkspaceSnapshot.capture(repository)
+
+    assert before.inspection_complete
+    assert after.inspection_complete
+    assert before.fingerprint != after.fingerprint
+    assert {change.name for change in before.compare(after)} == {"untracked-mode"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows stat behavior is required")
+def test_windows_untracked_executable_extension_has_stable_git_identity(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    untracked = repository.path / "stable.exe"
+    content = b"stable executable content\n"
+    untracked.write_bytes(content)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert snapshot.inspection_complete
+    assert snapshot.untracked_file_modes == (("stable.exe", "100644"),)
+    assert snapshot.untracked_file_hashes == (
+        ("stable.exe", hashlib.sha256(content).hexdigest()),
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable mode is required")
+def test_real_untracked_executable_mode_change_changes_fingerprint(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    untracked = repository.path / "script.sh"
+    untracked.write_text("#!/bin/sh\n", encoding="utf-8")
+    untracked.chmod(0o644)
+    before = WorkspaceSnapshot.capture(repository)
+
+    untracked.chmod(0o755)
+    after = WorkspaceSnapshot.capture(repository)
+
+    assert before.inspection_complete
+    assert after.inspection_complete
+    assert dict(before.untracked_file_modes)["script.sh"] == "100644"
+    assert dict(after.untracked_file_modes)["script.sh"] == "100755"
+    assert before.fingerprint != after.fingerprint
+    assert {change.name for change in before.compare(after)} == {"untracked-mode"}
+
+
+def test_untracked_link_retargeting_hashes_link_text_without_following(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    first_target = tmp_path / "first.txt"
+    second_target = tmp_path / "second.txt"
+    first_target.write_text("identical\n", encoding="utf-8")
+    second_target.write_text("identical\n", encoding="utf-8")
+    link = repository.path / "linked.txt"
+    try:
+        link.symlink_to(first_target)
+    except OSError as error:
+        pytest.skip(f"symbolic links are unavailable: {error}")
+    before = WorkspaceSnapshot.capture(repository)
+
+    link.unlink()
+    link.symlink_to(second_target)
+    after = WorkspaceSnapshot.capture(repository)
+
+    assert before.inspection_complete
+    assert after.inspection_complete
+    assert before.untracked_file_modes == (("linked.txt", "120000"),)
+    assert after.untracked_file_modes == (("linked.txt", "120000"),)
+    assert before.untracked_file_hashes != after.untracked_file_hashes
+    assert before.fingerprint != after.fingerprint
+    assert {change.name for change in before.compare(after)} == {"untracked-content"}
+
+
+def test_dangling_untracked_link_has_a_complete_stable_identity(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    link = repository.path / "dangling.txt"
+    try:
+        link.symlink_to("missing-target.txt")
+    except OSError as error:
+        pytest.skip(f"symbolic links are unavailable: {error}")
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert snapshot.inspection_complete
+    assert snapshot.untracked_file_modes == (("dangling.txt", "120000"),)
+    assert snapshot.untracked_file_hashes == (
+        ("dangling.txt", hashlib.sha256(os.fsencode("missing-target.txt")).hexdigest()),
+    )
+
+
+def test_regular_file_to_link_replacement_changes_type_identity(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    target = repository.path / "target.txt"
+    target.write_text("target\n", encoding="utf-8")
+    entry = repository.path / "entry.txt"
+    entry.write_text("target.txt", encoding="utf-8")
+    before = WorkspaceSnapshot.capture(repository)
+
+    entry.unlink()
+    try:
+        entry.symlink_to("target.txt")
+    except OSError as error:
+        pytest.skip(f"symbolic links are unavailable: {error}")
+    after = WorkspaceSnapshot.capture(repository)
+
+    assert before.inspection_complete
+    assert after.inspection_complete
+    assert before.untracked_file_hashes == after.untracked_file_hashes
+    assert before.fingerprint != after.fingerprint
+    assert {change.name for change in before.compare(after)} == {"untracked-mode"}
+
+
+def test_oversized_untracked_regular_file_fails_closed(
+    monkeypatch,
+    tmp_path,
+):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    repository.path.joinpath("large.bin").write_bytes(b"12345")
+    monkeypatch.setattr(git_safety_module, "MAX_UNTRACKED_FILE_BYTES", 4)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any("4-byte size limit" in error for error in snapshot.inspection_errors)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation is unavailable")
+def test_untracked_fifo_is_rejected_before_open(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    fifo = repository.path / "workspace.fifo"
+    os.mkfifo(fifo)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any(
+        "untracked-content:workspace.fifo" in error
+        and "unsupported file type" in error
+        for error in snapshot.inspection_errors
+    )
+
+
+def test_untracked_special_entry_is_rejected_through_capture(monkeypatch, tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    entry = repository.path / "special-entry"
+    entry.write_bytes(b"content")
+    original_lstat = type(entry).lstat
+
+    class StatWithFifoMode:
+        def __init__(self, details):
+            self._details = details
+            self.st_mode = stat.S_IFIFO | stat.S_IRUSR | stat.S_IWUSR
+
+        def __getattr__(self, name):
+            return getattr(self._details, name)
+
+    def controlled_lstat(path):
+        details = original_lstat(path)
+        return StatWithFifoMode(details) if path == entry else details
+
+    monkeypatch.setattr(type(entry), "lstat", controlled_lstat)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any(
+        "untracked-content:special-entry" in error
+        and "unsupported file type" in error
+        for error in snapshot.inspection_errors
+    )
+
+
+def test_untracked_reparse_entry_is_rejected_through_capture(monkeypatch, tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    entry = repository.path / "reparse-entry"
+    entry.write_bytes(b"content")
+    original_lstat = type(entry).lstat
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    class StatWithReparseAttribute:
+        def __init__(self, details):
+            self._details = details
+            self.st_file_attributes = (
+                (getattr(details, "st_file_attributes", 0) or 0) | reparse_flag
+            )
+
+        def __getattr__(self, name):
+            return getattr(self._details, name)
+
+    def controlled_lstat(path):
+        details = original_lstat(path)
+        return StatWithReparseAttribute(details) if path == entry else details
+
+    monkeypatch.setattr(type(entry), "lstat", controlled_lstat)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any(
+        "untracked-content:reparse-entry" in error and "reparse point" in error
+        for error in snapshot.inspection_errors
+    )
+
+
+def test_regular_file_replacement_during_open_is_rejected(monkeypatch, tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    entry = repository.path / "entry.txt"
+    replacement = tmp_path / "replacement.txt"
+    entry.write_text("same content\n", encoding="utf-8")
+    replacement.write_text("same content\n", encoding="utf-8")
+    original_open = os.open
+
+    def replacing_open(path, flags):
+        if path == entry:
+            entry.unlink()
+            replacement.replace(entry)
+        return original_open(path, flags)
+
+    monkeypatch.setattr(os, "open", replacing_open)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any(
+        "untracked-content:entry.txt" in error
+        and "changed before it could be read" in error
+        for error in snapshot.inspection_errors
+    )
+
+
+@pytest.mark.parametrize("replacement_timing", ["during", "after"])
+def test_regular_file_replacement_while_reading_is_rejected(
+    monkeypatch,
+    tmp_path,
+    replacement_timing,
+):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    entry = repository.path / "entry.txt"
+    entry.write_text("same content\n", encoding="utf-8")
+    original_open = os.open
+    original_read = os.read
+    original_lstat = type(entry).lstat
+    entry_descriptor = None
+    replaced = False
+    entry_path = os.path.normcase(os.path.abspath(entry))
+
+    class StatWithReplacementIdentity:
+        def __init__(self, details):
+            self._details = details
+            self.st_ino = details.st_ino + 1
+
+        def __getattr__(self, name):
+            return getattr(self._details, name)
+
+    def is_entry_path(path):
+        return os.path.normcase(os.path.abspath(path)) == entry_path
+
+    def controlled_open(path, flags):
+        nonlocal entry_descriptor
+        descriptor = original_open(path, flags)
+        if is_entry_path(path):
+            entry_descriptor = descriptor
+        return descriptor
+
+    def controlled_lstat(path):
+        details = original_lstat(path)
+        if is_entry_path(path) and replaced:
+            return StatWithReplacementIdentity(details)
+        return details
+
+    def replacing_read(descriptor, size):
+        nonlocal replaced
+        if (
+            descriptor == entry_descriptor
+            and replacement_timing == "during"
+            and not replaced
+        ):
+            replaced = True
+        chunk = original_read(descriptor, size)
+        if (
+            descriptor == entry_descriptor
+            and replacement_timing == "after"
+            and not chunk
+            and not replaced
+        ):
+            replaced = True
+        return chunk
+
+    monkeypatch.setattr(os, "open", controlled_open)
+    monkeypatch.setattr(os, "read", replacing_read)
+    monkeypatch.setattr(type(entry), "lstat", controlled_lstat)
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert replaced
+    assert not snapshot.inspection_complete
+    assert any(
+        "untracked-content:entry.txt" in error
+        and "changed while it was being read" in error
+        for error in snapshot.inspection_errors
+    )
 
 
 def test_untracked_path_and_existing_content_changes_are_both_reported(tmp_path):
@@ -198,10 +543,13 @@ def test_untracked_content_read_failure_marks_snapshot_incomplete(
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     repository.path.joinpath("untracked.txt").write_text("content\n", encoding="utf-8")
 
-    def fail_hash(path):
+    def fail_identity(path, *, maximum_bytes):
         raise PermissionError(f"denied: {path}")
 
-    monkeypatch.setattr("ticket_automation.git_safety._file_sha256", fail_hash)
+    monkeypatch.setattr(
+        "ticket_automation.git_safety._untracked_entry_identity",
+        fail_identity,
+    )
 
     snapshot = WorkspaceSnapshot.capture(repository)
 
@@ -244,6 +592,7 @@ def test_snapshot_paths_are_sorted_deterministically(tmp_path):
         snapshot,
         untracked_paths=tuple(reversed(snapshot.untracked_paths)),
         untracked_file_hashes=tuple(reversed(snapshot.untracked_file_hashes)),
+        untracked_file_modes=tuple(reversed(snapshot.untracked_file_modes)),
     )
 
     assert snapshot.untracked_paths == ("a.txt", "z.txt")
@@ -263,6 +612,7 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
         tracked_diff_sha256=empty_hash,
         untracked_paths=("z.txt", "a.txt"),
         untracked_file_hashes=(("z.txt", z_hash), ("a.txt", a_hash)),
+        untracked_file_modes=(("z.txt", "100755"), ("a.txt", "100644")),
         environment_roots=("z-env", "a-env"),
         inspection_complete=True,
     )
@@ -271,6 +621,10 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
     assert snapshot.staged_paths == ("a.py", "z.py")
     assert snapshot.untracked_paths == ("a.txt", "z.txt")
     assert snapshot.untracked_file_hashes == (("a.txt", a_hash), ("z.txt", z_hash))
+    assert snapshot.untracked_file_modes == (
+        ("a.txt", "100644"),
+        ("z.txt", "100755"),
+    )
     assert snapshot.environment_roots == ("a-env", "z-env")
     expected_json = (
         '{"branch":"feature/example","environment_roots":["a-env","z-env"],'
@@ -278,17 +632,40 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
         f'"head_sha":"{"a" * 40}","inspection_complete":true,'
         '"inspection_errors":[],"repository_path":'
         f"{json.dumps(snapshot.repository_path.as_posix())},"
-        '"schema_version":1,'
+        '"schema_version":2,'
         f'"staged_diff_sha256":"{empty_hash}",'
         '"staged_paths":["a.py","z.py"],'
         f'"tracked_diff_sha256":"{empty_hash}",'
         f'"untracked_file_hashes":[["a.txt","{a_hash}"],["z.txt","{z_hash}"]],'
+        '"untracked_file_modes":[["a.txt","100644"],["z.txt","100755"]],'
         '"untracked_paths":["a.txt","z.txt"]}'
     )
     assert snapshot.canonical_json() == expected_json
     assert snapshot.fingerprint == hashlib.sha256(expected_json.encode()).hexdigest()
     with pytest.raises(FrozenInstanceError):
         snapshot.__setattr__("branch", "other")
+
+
+def test_workspace_snapshot_preserves_legacy_positional_inspection_errors(tmp_path):
+    empty_hash = hashlib.sha256(b"").hexdigest()
+
+    snapshot = WorkspaceSnapshot(
+        tmp_path / "repo",
+        "feature/example",
+        "a" * 40,
+        (),
+        empty_hash,
+        empty_hash,
+        (),
+        (),
+        (),
+        True,
+        ("legacy inspection error",),
+    )
+
+    assert snapshot.inspection_errors == ("legacy inspection error",)
+    assert not snapshot.inspection_complete
+    assert snapshot.untracked_file_modes == ()
 
 
 @pytest.mark.parametrize(
@@ -298,6 +675,20 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
         ({"staged_diff_sha256": None}, "staged-diff"),
         ({"tracked_diff_sha256": "invalid"}, "tracked-worktree"),
         ({"untracked_file_hashes": ()}, "paths and content hashes"),
+        ({"untracked_file_modes": ()}, "paths and Git modes"),
+        (
+            {
+                "untracked_file_modes": (
+                    ("file.txt", "100644"),
+                    ("file.txt", "100755"),
+                )
+            },
+            "conflicting modes",
+        ),
+        (
+            {"untracked_file_modes": (("file.txt", "100600"),)},
+            "invalid Git entry mode",
+        ),
     ],
 )
 def test_invalid_trusted_construction_is_forced_incomplete(
@@ -316,6 +707,7 @@ def test_invalid_trusted_construction_is_forced_incomplete(
         tracked_diff_sha256=empty_hash,
         untracked_paths=("file.txt",),
         untracked_file_hashes=(("file.txt", content_hash),),
+        untracked_file_modes=(("file.txt", "100644"),),
         environment_roots=(),
         inspection_complete=True,
     )
