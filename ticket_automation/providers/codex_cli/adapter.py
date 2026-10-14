@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -22,6 +25,8 @@ from ...application.agent_execution import (
 )
 from ...domain.task_results import ResultValidationError, TaskResult
 from ...persistence import JsonObject, format_timestamp
+from ...process_supervision import run_owned_process
+from . import result_file
 from .command import build_command, sandbox_for
 from .evidence import (
     RESULT_ARTIFACT,
@@ -59,6 +64,11 @@ from .results import decode_result
 from .settings import CodexCliSettings, validate_codex_cli_settings
 
 ResultT = TypeVar("ResultT", bound=TaskResult)
+
+_RESULT_READ_SECONDS = 2.0
+_RESULT_READ_CLEANUP_SECONDS = 0.5
+_RESULT_READER_SOURCE = Path(result_file.__file__).read_text(encoding="utf-8")
+_RESULT_READER_POPEN = subprocess.Popen
 
 
 class _InvocationStartObserverError(BaseException):
@@ -290,7 +300,8 @@ class CodexCliAgentExecutor:
                         deadline=overall_deadline,
                     )
                     diagnostic_bytes, diagnostic, _ = _read_scratch_result(
-                        scratch_result
+                        scratch_result,
+                        deadline=overall_deadline,
                     )
                     _write_scratch_diagnostic(paths, diagnostic_bytes, diagnostic)
                     process_metadata = _process_evidence_metadata(
@@ -329,7 +340,8 @@ class CodexCliAgentExecutor:
                             deadline=overall_deadline,
                         )
                         diagnostic_bytes, diagnostic, _ = _read_scratch_result(
-                            scratch_result
+                            scratch_result,
+                            deadline=overall_deadline,
                         )
                         _write_scratch_diagnostic(paths, diagnostic_bytes, diagnostic)
                         elapsed = max(0.0, time.monotonic() - runner_started)
@@ -384,7 +396,8 @@ class CodexCliAgentExecutor:
                         exit_code=None,
                     )
                 raw_result_bytes, raw_result, result_read_error = _read_scratch_result(
-                    scratch_result
+                    scratch_result,
+                    deadline=overall_deadline,
                 )
                 if raw_result_bytes is not None and raw_result is None:
                     write_diagnostic_result_bytes(paths, raw_result_bytes)
@@ -679,17 +692,56 @@ def _schema_for(task_kind: AgentTaskKind) -> Path:
 
 def _read_scratch_result(
     path: Path,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[bytes | None, str | None, OSError | UnicodeError | None]:
     value: bytes | None = None
     try:
-        value = path.read_bytes()
+        read_deadline = clock() + _RESULT_READ_SECONDS
+        if deadline is not None:
+            read_deadline = min(read_deadline, deadline)
+        remaining = max(0.0, read_deadline - clock())
+        if remaining <= 0:
+            raise TimeoutError("Codex result read deadline expired.")
+        cleanup_seconds = min(_RESULT_READ_CLEANUP_SECONDS, remaining / 2)
+        work_seconds = max(0.0, remaining - cleanup_seconds)
+        if work_seconds <= 0:
+            raise TimeoutError("Codex result read deadline expired.")
+        reader = run_owned_process(
+            (
+                sys.executable,
+                "-I",
+                "-c",
+                _RESULT_READER_SOURCE,
+                os.fspath(path),
+                str(result_file.MAX_RESULT_BYTES),
+            ),
+            cwd=path.parent,
+            timeout_seconds=work_seconds,
+            cleanup_seconds=cleanup_seconds,
+            monotonic=clock,
+            popen=_RESULT_READER_POPEN,
+        )
+        if reader.timed_out:
+            raise TimeoutError("Codex result read deadline expired.")
+        if reader.infrastructure_error is not None:
+            raise OSError(reader.infrastructure_error)
+        if (
+            not reader.cleanup.tree_termination_confirmed
+            or not reader.cleanup.output_drained
+        ):
+            raise OSError("Codex result reader cleanup could not be confirmed.")
+        if reader.returncode == 2:
+            raise FileNotFoundError(path)
+        if reader.returncode != 0:
+            detail = reader.stderr.decode("utf-8", errors="replace").strip()
+            raise OSError(detail or "Codex result file was rejected.")
+        if len(reader.stdout) > result_file.MAX_RESULT_BYTES:
+            raise OSError("Codex result reader exceeded its output size limit.")
+        value = reader.stdout
     except OSError as error:
         return None, None, error
-    finally:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
     try:
         return value, value.decode("utf-8"), None
     except UnicodeError as error:

@@ -54,6 +54,9 @@ fence after finalization, for writable and review attempts. Unconfirmed tree
 cleanup is represented by a provider-neutral cleanup-uncertain failure and forces
 writable runs to `HUMAN_REQUIRED`, even if the immediate workspace snapshot is
 unchanged. The canonical result remains in external provider scratch until
-validation. Non-UTF-8 result bytes are retained as octet-stream diagnostics.
+validation. A contained two-second reader now accepts only stable, singly linked
+regular result files up to one MiB, within the invocation's remaining allowance;
+unsafe or oversized content is discarded rather than published as diagnostics.
+Non-UTF-8 result bytes are retained as octet-stream diagnostics.
 Provider-native execution evidence is now schema 2 and records deadline,
 terminal, finalisation, termination, cleanup, and structured-result decisions.

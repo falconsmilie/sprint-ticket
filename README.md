@@ -155,8 +155,12 @@ atomically promoted; after a late capture failure, the adapter instead publishes
 a stable copy of the complete captured prefix plus the uniquely observed
 diagnostic suffix. A blocked staging writer can therefore never mutate the
 published artifact. The canonical result file is different: Codex writes
-it in external provider scratch storage, and the adapter validates it before
-publishing either a typed result or separate diagnostic evidence. A successful
+it in external provider scratch storage. The adapter accepts at most one MiB
+from a stable, singly linked regular file; links, reparse points, special files,
+entry replacement, and growth during the read are rejected. Validation, reading,
+and scratch-entry removal run in a contained helper for at most two seconds and
+never exceed the invocation's remaining publication allowance. Rejected content
+is not copied into typed or diagnostic evidence. A successful
 `turn.completed` and its final structured agent message must both be observed
 strictly before the monotonic work deadline. Timely completion permits at most
 five seconds from that terminal observation for normal process exit and result

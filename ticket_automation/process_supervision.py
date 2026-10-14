@@ -289,6 +289,7 @@ def run_owned_process(
     timeout_seconds: float | None,
     cleanup_seconds: float = PROCESS_CLEANUP_SECONDS,
     monotonic: Callable[[], float] = time.monotonic,
+    popen: Callable[..., subprocess.Popen[bytes]] | None = None,
 ) -> OwnedProcessResult:
     """Run one command while owning descendants until confirmed cleanup."""
 
@@ -301,7 +302,8 @@ def run_owned_process(
     }
     popen_options.update(containment_popen_options())
     started = monotonic()
-    process = subprocess.Popen(argv, **popen_options)
+    launcher = subprocess.Popen if popen is None else popen
+    process = launcher(argv, **popen_options)
     containment: ProcessContainment | None = None
     collectors: tuple[_OutputCollector, _OutputCollector] | None = None
     try:

@@ -49,6 +49,7 @@ from ticket_automation.providers.codex_cli import (
 from ticket_automation.providers.codex_cli import adapter as adapter_module
 from ticket_automation.providers.codex_cli import evidence as evidence_module
 from ticket_automation.providers.codex_cli import process as process_module
+from ticket_automation.providers.codex_cli import result_file as result_file_module
 from ticket_automation.providers.codex_cli.command import build_command
 
 EXISTING_EXECUTABLE = str(Path(sys.executable).resolve())
@@ -1054,6 +1055,268 @@ def test_timeout_preserves_non_utf8_result_as_binary_diagnostic(
         if item.run_relative_path.endswith(diagnostic.name)
     )
     assert reference.media_type == "application/octet-stream"
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+def test_adapter_rejects_external_hardlink_results_without_publishing_contents(
+    tmp_path: Path,
+    times_out: bool,
+) -> None:
+    payload = json.dumps(implementation_payload())
+    external = tmp_path / "external-result.json"
+    external.write_text(payload, encoding="utf-8")
+
+    class HardlinkResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            os.link(external, output)
+            if times_out:
+                raise CodexProcessTimedOut(
+                    CodexProcessTimeout("partial\n", "late\n", timeout_seconds or 0)
+                )
+            return completed_codex_process_result(
+                payload,
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    execution = CodexCliAgentExecutor(
+        SETTINGS,
+        runner=HardlinkResultRunner(),
+    ).execute(request(tmp_path))
+
+    expected = (
+        AgentFailureCategory.TIMEOUT
+        if times_out
+        else AgentFailureCategory.MISSING_RESULT
+    )
+    assert execution.failure_category is expected
+    assert execution.provider_metadata["structured_result_present"] is False
+    assert external.read_text(encoding="utf-8") == payload
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.json").exists()
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.bin").exists()
+
+
+def test_adapter_rejects_symlink_result_without_publishing_external_contents(
+    tmp_path: Path,
+) -> None:
+    probe_target = tmp_path / "symlink-probe-target"
+    probe_link = tmp_path / "symlink-probe-link"
+    probe_target.write_text("probe", encoding="utf-8")
+    try:
+        probe_link.symlink_to(probe_target)
+    except OSError as error:
+        pytest.skip(f"file symlinks unavailable: {error}")
+    probe_link.unlink()
+
+    payload = json.dumps(implementation_payload())
+    external = tmp_path / "external-symlink-result.json"
+    external.write_text(payload, encoding="utf-8")
+
+    class SymlinkResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            output.symlink_to(external)
+            return completed_codex_process_result(
+                payload,
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    execution = CodexCliAgentExecutor(
+        SETTINGS,
+        runner=SymlinkResultRunner(),
+    ).execute(request(tmp_path))
+
+    assert execution.failure_category is AgentFailureCategory.MISSING_RESULT
+    assert execution.provider_metadata["structured_result_present"] is False
+    assert external.read_text(encoding="utf-8") == payload
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.json").exists()
+
+
+def test_adapter_rejects_oversized_result_without_diagnostic_copy(
+    tmp_path: Path,
+) -> None:
+    class OversizedResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            output.write_bytes(b"x" * (result_file_module.MAX_RESULT_BYTES + 1))
+            return completed_codex_process_result(
+                implementation_payload(),
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    execution = CodexCliAgentExecutor(
+        SETTINGS,
+        runner=OversizedResultRunner(),
+    ).execute(request(tmp_path))
+
+    assert execution.failure_category is AgentFailureCategory.MISSING_RESULT
+    assert execution.provider_metadata["structured_result_present"] is False
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.json").exists()
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.bin").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no filesystem FIFOs")
+def test_adapter_rejects_fifo_result_without_blocking(tmp_path: Path) -> None:
+    class FifoResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            os.mkfifo(output)
+            return completed_codex_process_result(
+                implementation_payload(),
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    started = time.monotonic()
+    execution = CodexCliAgentExecutor(
+        SETTINGS,
+        runner=FifoResultRunner(),
+    ).execute(request(tmp_path))
+
+    assert time.monotonic() - started < 1
+    assert execution.failure_category is AgentFailureCategory.MISSING_RESULT
+    assert execution.provider_metadata["structured_result_present"] is False
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+def test_adapter_bounds_stalled_result_reader_on_success_and_timeout_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    times_out: bool,
+) -> None:
+    monkeypatch.setattr(
+        adapter_module,
+        "_RESULT_READER_SOURCE",
+        "import time\ntime.sleep(30)\n",
+    )
+    monkeypatch.setattr(adapter_module, "_RESULT_READ_SECONDS", 0.2)
+    monkeypatch.setattr(adapter_module, "_RESULT_READ_CLEANUP_SECONDS", 0.1)
+    payload = json.dumps(implementation_payload())
+
+    class ResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            output.write_text(payload, encoding="utf-8")
+            if times_out:
+                raise CodexProcessTimedOut(
+                    CodexProcessTimeout("partial\n", "late\n", timeout_seconds or 0)
+                )
+            return completed_codex_process_result(
+                payload,
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    started = time.monotonic()
+    execution = CodexCliAgentExecutor(SETTINGS, runner=ResultRunner()).execute(
+        request(tmp_path)
+    )
+
+    assert time.monotonic() - started < 1
+    expected = (
+        AgentFailureCategory.TIMEOUT
+        if times_out
+        else AgentFailureCategory.MISSING_RESULT
+    )
+    assert execution.failure_category is expected
+    assert execution.provider_metadata["structured_result_present"] is False
+    assert not (tmp_path / "artifacts" / "codex-diagnostic-result.json").exists()
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+def test_adapter_rejects_entry_replacement_after_initial_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    times_out: bool,
+) -> None:
+    replacement_name = "replacement-result.json"
+    replacement_marker = "entry replacement must not be published"
+    replacement_observed = tmp_path / "entry-replacement-observed"
+    initial_validation = (
+        "    initial = path.lstat()\n"
+        "    _validate_entry(initial, maximum_bytes=maximum_bytes)\n"
+    )
+    assert adapter_module._RESULT_READER_SOURCE.count(initial_validation) == 1
+    reader_source = adapter_module._RESULT_READER_SOURCE.replace(
+        initial_validation,
+        initial_validation
+        + f"    os.replace(path.with_name({replacement_name!r}), path)\n"
+        + f"    Path({os.fspath(replacement_observed)!r}).write_text(\n"
+        + "        'replaced', encoding='utf-8'\n"
+        + "    )\n",
+    )
+    monkeypatch.setattr(adapter_module, "_RESULT_READER_SOURCE", reader_source)
+    original_payload = json.dumps(implementation_payload(summary="original result"))
+    replacement_payload = json.dumps(
+        implementation_payload(summary=replacement_marker)
+    )
+
+    class ReplacingResultRunner:
+        def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
+            del stdin
+            if on_process_start is not None:
+                on_process_start()
+            output = Path(command.argv[command.argv.index("--output-last-message") + 1])
+            output.write_text(original_payload, encoding="utf-8")
+            output.with_name(replacement_name).write_text(
+                replacement_payload,
+                encoding="utf-8",
+            )
+            if times_out:
+                raise CodexProcessTimedOut(
+                    CodexProcessTimeout("partial\n", "late\n", timeout_seconds or 0)
+                )
+            return completed_codex_process_result(
+                original_payload,
+                timeout_seconds=timeout_seconds or 60,
+            )
+
+    started = time.monotonic()
+    execution = CodexCliAgentExecutor(
+        SETTINGS,
+        runner=ReplacingResultRunner(),
+    ).execute(request(tmp_path))
+    elapsed = time.monotonic() - started
+
+    expected = (
+        AgentFailureCategory.TIMEOUT
+        if times_out
+        else AgentFailureCategory.MISSING_RESULT
+    )
+    assert replacement_observed.read_text(encoding="utf-8") == "replaced"
+    assert elapsed < (
+        adapter_module._RESULT_READ_SECONDS
+        + adapter_module._RESULT_READ_CLEANUP_SECONDS
+    )
+    assert execution.failure_category is expected
+    assert execution.result is None
+    assert execution.provider_metadata["timed_out"] is times_out
+    assert execution.provider_metadata["structured_result_present"] is False
+    artifacts = tmp_path / "artifacts"
+    for name in (
+        "codex-result.json",
+        "codex-diagnostic-result.json",
+        "codex-diagnostic-result.bin",
+    ):
+        assert not (artifacts / name).exists()
+    assert all(
+        replacement_marker.encode() not in path.read_bytes()
+        for path in artifacts.iterdir()
+        if path.is_file()
+    )
 
 
 def test_timeout_diagnostic_result_atomically_replaces_invocation_hardlink(
