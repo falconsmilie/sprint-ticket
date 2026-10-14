@@ -54,9 +54,90 @@ individual deterministic command. Both policies are shown by `preflight`.
 
 SprintTicket does not install or own pytest, ruff, pyright, or any other
 target-project verification tool. Its own development tools are in the `dev`
-dependency group.
+dependency group and are resolved exactly in `requirements-dev.lock`.
 
 See [architecture boundaries](docs/architecture.md), [provider contract testing](docs/provider-contract-testing.md), and [release notes](docs/release-notes.md).
+
+## Development and validation
+
+Python 3.11 and 3.12 are regularly validated on Ubuntu 24.04 and Windows
+Server 2022. Python 3.11 remains the package minimum; versions outside that
+matrix are not excluded, but are not part of the regular compatibility claim.
+
+Create a clean environment and install the locked development/build tools
+before the editable project. Build isolation and dependency installation are
+disabled for the second command so it cannot replace the locked toolchain.
+
+On Windows (PowerShell):
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.lock
+.\.venv\Scripts\python.exe -m pip install --disable-pip-version-check --no-build-isolation --no-deps --editable .
+.\.venv\Scripts\python.exe -m pip check
+```
+
+On Ubuntu/Linux:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --disable-pip-version-check -r requirements-dev.lock
+.venv/bin/python -m pip install --disable-pip-version-check --no-build-isolation --no-deps --editable .
+.venv/bin/python -m pip check
+```
+
+Run the complete offline gate with the environment's Python.
+
+On Windows (PowerShell):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -ra
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m ruff format --check .
+```
+
+On Ubuntu/Linux:
+
+```bash
+.venv/bin/python -m pytest -ra
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
+```
+
+The full pytest command discovers the architecture fitness and provider
+contract tests as well as the lifecycle suite. Tests for Windows thread I/O
+and Job Objects skip only away from Windows. POSIX process-group and FIFO tests
+skip only away from POSIX. A generic lifecycle, configuration, or provider
+contract test must not acquire an operating-system skip. Pytest temporary
+directories use the host temporary directory; do not direct `--basetemp` into
+the repository.
+
+To regenerate the lock, start with clean Python 3.11 environments, install the
+four intentional inputs shown below, and record every resolved package with the
+clean virtual environment interpreter's `pip freeze --exclude-editable`. Keep
+the Windows-only `colorama` marker when reconciling the Windows and Ubuntu
+results, then install the resulting lock and run `pip check` through that same
+interpreter on both operating systems and on Python 3.11 and 3.12. Update the
+matching direct pins in `pyproject.toml` in the same change.
+
+On Windows (PowerShell), from the newly created clean `.venv`:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest==9.1.1 ruff==0.17.0 hatchling==1.32.4 editables==0.5
+.\.venv\Scripts\python.exe -m pip freeze --exclude-editable
+```
+
+On Ubuntu/Linux, from the newly created clean `.venv`:
+
+```bash
+.venv/bin/python -m pip install pytest==9.1.1 ruff==0.17.0 hatchling==1.32.4 editables==0.5
+.venv/bin/python -m pip freeze --exclude-editable
+```
+
+Local results establish evidence only for the interpreter and operating system
+that ran them. The required hosted evidence is the four-row GitHub Actions
+matrix in `.github/workflows/validation.yml`; a local pass must not be reported
+as an unobserved hosted or native-platform result.
 
 `runner.max_correction_rounds` defaults to `1`. A versioned resolved run policy
 is persisted in `run.json`. It records all three task assignments, their access,

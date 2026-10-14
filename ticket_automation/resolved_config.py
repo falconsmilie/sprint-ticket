@@ -767,10 +767,7 @@ def _validate_resolved_timeout(
         not valid
         or not represented.is_integer()
         or not (0 < represented < float("inf"))
-        or (
-            isinstance(timeout_seconds, int)
-            and int(represented) != timeout_seconds
-        )
+        or (isinstance(timeout_seconds, int) and int(represented) != timeout_seconds)
     ):
         raise ResolvedRunPolicyError(
             f"{label} must be a finite, positive whole number of seconds that "

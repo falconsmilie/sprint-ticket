@@ -246,8 +246,7 @@ def test_untracked_fifo_is_rejected_before_open(tmp_path):
 
     assert not snapshot.inspection_complete
     assert any(
-        "untracked-content:workspace.fifo" in error
-        and "unsupported file type" in error
+        "untracked-content:workspace.fifo" in error and "unsupported file type" in error
         for error in snapshot.inspection_errors
     )
 
@@ -276,8 +275,7 @@ def test_untracked_special_entry_is_rejected_through_capture(monkeypatch, tmp_pa
 
     assert not snapshot.inspection_complete
     assert any(
-        "untracked-content:special-entry" in error
-        and "unsupported file type" in error
+        "untracked-content:special-entry" in error and "unsupported file type" in error
         for error in snapshot.inspection_errors
     )
 
@@ -293,8 +291,8 @@ def test_untracked_reparse_entry_is_rejected_through_capture(monkeypatch, tmp_pa
         def __init__(self, details):
             self._details = details
             self.st_file_attributes = (
-                (getattr(details, "st_file_attributes", 0) or 0) | reparse_flag
-            )
+                getattr(details, "st_file_attributes", 0) or 0
+            ) | reparse_flag
 
         def __getattr__(self, name):
             return getattr(self._details, name)

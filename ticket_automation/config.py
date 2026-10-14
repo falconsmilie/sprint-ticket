@@ -60,7 +60,9 @@ def _default_agent_timeouts() -> Mapping[AgentTaskKind, int]:
 class AgentSettings:
     assignments: Mapping[AgentTaskKind, ProviderId]
     providers: Mapping[ProviderId, Mapping[str, object]]
-    timeouts: Mapping[AgentTaskKind, int] = field(default_factory=_default_agent_timeouts)
+    timeouts: Mapping[AgentTaskKind, int] = field(
+        default_factory=_default_agent_timeouts
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.assignments, Mapping):

@@ -195,6 +195,7 @@ def _atomic_write_text_payload(
             write_payload(output)
             output.flush()
             os.fsync(output.fileno())
+
         def replace_destination() -> None:
             assert temporary is not None
             os.replace(temporary, destination)

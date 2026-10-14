@@ -38,11 +38,12 @@ def test_cli_help_succeeds(tmp_path):
 
 
 def test_cli_config_output(tmp_path):
+    configured_repo = (tmp_path / "configured-project").resolve()
     tmp_path.joinpath("config.local.toml").write_text(
-        """
+        f"""
 [project]
 name = "Configured project"
-repo = "C:/Projects/configured-project"
+repo = {json.dumps(str(configured_repo))}
 protected_branches = ["main"]
 
 [agents.assignments]
@@ -66,18 +67,19 @@ timeout_seconds = 1800
     assert result.returncode == 0
     assert "TicketAutomation configuration" in result.stdout
     assert "Configured project" in result.stdout
-    assert "C:\\Projects\\configured-project" in result.stdout
+    assert str(configured_repo) in result.stdout
     assert f"model: {DEFAULT_CODEX_MODEL}" in result.stdout
     assert f"reasoning_effort: {DEFAULT_CODEX_REASONING_EFFORT}" in result.stdout
     assert "tests (1800s): python -m pytest" in result.stdout
 
 
 def test_cli_config_reports_unknown_assigned_provider(tmp_path):
+    configured_repo = (tmp_path / "configured-project").resolve()
     tmp_path.joinpath("config.local.toml").write_text(
-        """
+        f"""
 [project]
 name = "Configured project"
-repo = "C:/Projects/configured-project"
+repo = {json.dumps(str(configured_repo))}
 protected_branches = ["main"]
 
 [agents.assignments]

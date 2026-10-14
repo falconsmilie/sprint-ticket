@@ -444,7 +444,7 @@ def test_failure_categories_accept_trusted_start_states(
 @pytest.mark.parametrize(
     "changes",
     [
-        {"started_at": datetime(2026, 1, 1)},  # noqa: DTZ001 - intentionally naive
+        {"started_at": datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None)},
         {"duration_seconds": float("nan")},
         {"duration_seconds": float("inf")},
         {"duration_seconds": 1},

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -26,15 +27,16 @@ def test_example_config_is_not_loaded_at_runtime(tmp_path):
 
 
 def test_application_and_provider_defaults_work_without_example_file(tmp_path):
+    repository_path = (tmp_path / "local-project").resolve()
     local_config = tmp_path / "config.local.toml"
-    local_config.write_text(_config_toml(), encoding="utf-8")
+    local_config.write_text(_config_toml(repository_path), encoding="utf-8")
 
     config = load_config(tmp_path)
     providers = prepare_production_agents(config)
     provider = providers.display_settings()[ProviderId("codex-cli")]
 
     assert config.project.name == "Local project"
-    assert config.project.repo.as_posix() == "D:/work/local-project"
+    assert config.project.repo == repository_path
     assert config.runner.max_correction_rounds == 1
     assert all(
         config.agents.assignments[kind] == ProviderId("codex-cli")
@@ -46,8 +48,8 @@ def test_application_and_provider_defaults_work_without_example_file(tmp_path):
     assert config.agents.timeouts == {kind: 3600 for kind in AgentTaskKind}
 
 
-def test_agent_timeout_partial_overrides_and_summary():
-    raw = base_raw_config()
+def test_agent_timeout_partial_overrides_and_summary(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {"review_seconds": 91}  # type: ignore[index]
 
     config = parse_config(raw, configuration_directory=Path.cwd())
@@ -66,8 +68,8 @@ def test_agent_timeout_partial_overrides_and_summary():
     assert "correction: 3600s" in summary
 
 
-def test_all_agent_task_timeouts_are_independent():
-    raw = base_raw_config()
+def test_all_agent_task_timeouts_are_independent(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {  # type: ignore[index]
         "implementation_seconds": 120,
         "review_seconds": 90,
@@ -80,16 +82,16 @@ def test_all_agent_task_timeouts_are_independent():
 
 
 @pytest.mark.parametrize("value", [0, -1, True, "60", 1.5, None])
-def test_invalid_agent_timeout_values_are_rejected(value):
-    raw = base_raw_config()
+def test_invalid_agent_timeout_values_are_rejected(value, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {"implementation_seconds": value}  # type: ignore[index]
 
     with pytest.raises(ConfigError, match="agents.timeouts.implementation_seconds"):
         parse_config(raw, configuration_directory=Path.cwd())
 
 
-def test_agent_timeout_rejects_integer_that_execution_policy_cannot_represent():
-    raw = base_raw_config()
+def test_agent_timeout_rejects_integer_that_execution_policy_cannot_represent(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {  # type: ignore[index]
         "implementation_seconds": 2**53 + 1
     }
@@ -101,8 +103,8 @@ def test_agent_timeout_rejects_integer_that_execution_policy_cannot_represent():
         parse_config(raw, configuration_directory=Path.cwd())
 
 
-def test_agent_timeout_accepts_exact_execution_policy_precision_boundary():
-    raw = base_raw_config()
+def test_agent_timeout_accepts_exact_execution_policy_precision_boundary(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {  # type: ignore[index]
         "implementation_seconds": 2**53
     }
@@ -112,13 +114,15 @@ def test_agent_timeout_accepts_exact_execution_policy_precision_boundary():
     assert config.agents.timeouts[AgentTaskKind.IMPLEMENTATION] == 2**53
 
 
-def test_malformed_and_unknown_agent_timeout_tables_are_rejected():
-    raw = base_raw_config()
+def test_malformed_and_unknown_agent_timeout_tables_are_rejected(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = "one hour"  # type: ignore[index]
-    with pytest.raises(ConfigError, match="agents.timeouts must be a configuration table"):
+    with pytest.raises(
+        ConfigError, match="agents.timeouts must be a configuration table"
+    ):
         parse_config(raw, configuration_directory=Path.cwd())
 
-    raw = base_raw_config()
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["timeouts"] = {"idle_seconds": 10}  # type: ignore[index]
     with pytest.raises(ConfigError, match="agents.timeouts.*idle_seconds"):
         parse_config(raw, configuration_directory=Path.cwd())
@@ -128,6 +132,7 @@ def test_local_config_overrides_application_defaults(tmp_path):
     local_config = tmp_path / "config.local.toml"
     local_config.write_text(
         _config_toml(
+            tmp_path / "local-project",
             runner="\n[runner]\nmax_correction_rounds = 2\n",
             provider='executable = "codex"\nmodel = "local-model"\nreasoning_effort = "high"',
         ),
@@ -142,30 +147,30 @@ def test_local_config_overrides_application_defaults(tmp_path):
     assert settings["reasoning_effort"] == "high"
 
 
-def test_unknown_top_level_configuration_section_is_rejected():
-    raw = base_raw_config()
+def test_unknown_top_level_configuration_section_is_rejected(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["obsolete-provider"] = {"executable": "tool"}
     with pytest.raises(ConfigError, match="Unknown top-level configuration section"):
         parse_config(raw, configuration_directory=Path.cwd())
 
 
 @pytest.mark.parametrize("missing", list(AgentTaskKind))
-def test_every_task_assignment_is_required(missing):
-    raw = base_raw_config()
+def test_every_task_assignment_is_required(missing, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     del raw["agents"]["assignments"][missing.value]  # type: ignore[index]
     with pytest.raises(ConfigError, match=f"agents.assignments.{missing.value}"):
         parse_config(raw, configuration_directory=Path.cwd())
 
 
-def test_assignment_to_unconfigured_provider_is_rejected():
-    raw = base_raw_config()
+def test_assignment_to_unconfigured_provider_is_rejected(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["assignments"]["review"] = "missing"  # type: ignore[index]
     with pytest.raises(ConfigError, match="unconfigured provider missing"):
         parse_config(raw, configuration_directory=Path.cwd())
 
 
-def test_assigned_unregistered_provider_is_rejected_by_composition():
-    raw = base_raw_config()
+def test_assigned_unregistered_provider_is_rejected_by_composition(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["assignments"]["review"] = "stub"  # type: ignore[index]
     raw["agents"]["providers"]["stub"] = {}  # type: ignore[index]
     config = parse_config(raw, configuration_directory=Path.cwd())
@@ -173,8 +178,8 @@ def test_assigned_unregistered_provider_is_rejected_by_composition():
         prepare_production_agents(config)
 
 
-def test_missing_provider_settings_are_rejected_by_composition():
-    raw = base_raw_config()
+def test_missing_provider_settings_are_rejected_by_composition(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["agents"]["providers"]["codex-cli"] = {}  # type: ignore[index]
     config = parse_config(raw, configuration_directory=Path.cwd())
     with pytest.raises(ConfigError, match="codex-cli.executable"):
@@ -190,8 +195,8 @@ def test_missing_provider_settings_are_rejected_by_composition():
         (("provider", "reasoning_effort", "extreme"), "codex-cli.reasoning_effort"),
     ],
 )
-def test_invalid_required_values_are_rejected(patch, message):
-    raw = base_raw_config()
+def test_invalid_required_values_are_rejected(patch, message, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     section, key, value = patch
     if section == "provider":
         raw["agents"]["providers"]["codex-cli"][key] = value  # type: ignore[index]
@@ -227,16 +232,16 @@ def test_invalid_required_values_are_rejected(patch, message):
         ),
     ],
 )
-def test_invalid_verification_command_values_are_rejected(command, message):
-    raw = base_raw_config()
+def test_invalid_verification_command_values_are_rejected(command, message, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["verification"]["commands"] = [command]  # type: ignore[index]
 
     with pytest.raises(ConfigError, match=message):
         parse_config(raw, configuration_directory=Path.cwd())
 
 
-def test_verification_commands_retain_argument_boundaries():
-    raw = base_raw_config()
+def test_verification_commands_retain_argument_boundaries(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
     raw["verification"]["commands"][0]["argv"] = [  # type: ignore[index]
         "python",
         "-m",
@@ -252,11 +257,11 @@ def test_verification_commands_retain_argument_boundaries():
     )
 
 
-def base_raw_config() -> dict[str, object]:
+def base_raw_config(repository_path: Path) -> dict[str, object]:
     return {
         "project": {
             "name": "PhosPy",
-            "repo": "C:/Projects/phospy",
+            "repo": str(repository_path.resolve()),
             "protected_branches": ["main"],
         },
         "runner": {"max_correction_rounds": 3},
@@ -276,10 +281,15 @@ def base_raw_config() -> dict[str, object]:
     }
 
 
-def _config_toml(*, runner: str = "", provider: str = 'executable = "codex"') -> str:
+def _config_toml(
+    repository_path: Path,
+    *,
+    runner: str = "",
+    provider: str = 'executable = "codex"',
+) -> str:
     return f"""[project]
 name = "Local project"
-repo = "D:/work/local-project"
+repo = {json.dumps(str(repository_path.resolve()))}
 protected_branches = ["main"]
 {runner}
 [agents.assignments]

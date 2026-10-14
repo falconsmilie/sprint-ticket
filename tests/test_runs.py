@@ -296,8 +296,8 @@ def test_run_json_survives_load_save_round_trip(tmp_path):
 
 
 @pytest.mark.parametrize(("source", "target"), _VALID_TRANSITIONS)
-def test_run_record_accepts_every_legal_transition(source, target):
-    run_record = trusted_run_record(source)
+def test_run_record_accepts_every_legal_transition(source, target, tmp_path):
+    run_record = trusted_run_record(source, tmp_path / "trusted-repository")
     stop_reason = terminal_stop_reason(target)
 
     transitioned = run_record.transition_to(
@@ -323,17 +323,21 @@ def test_run_record_accepts_every_legal_transition(source, target):
         (WorkflowState.FAILED, WorkflowState.HUMAN_REQUIRED),
     ],
 )
-def test_run_record_rejects_representative_invalid_transitions(source, target):
+def test_run_record_rejects_representative_invalid_transitions(
+    source, target, tmp_path
+):
     with pytest.raises(ValueError, match=rf"{source.value} -> {target.value}"):
-        trusted_run_record(source).transition_to(
+        trusted_run_record(source, tmp_path / "trusted-repository").transition_to(
             target,
             updated_timestamp="2026-09-11T13:05:13Z",
         )
 
 
 @pytest.mark.parametrize("state", list(WorkflowState))
-def test_run_record_accepts_each_state_at_trusted_deserialization_boundary(state):
-    assert trusted_run_record(state).state == state
+def test_run_record_accepts_each_state_at_trusted_deserialization_boundary(
+    state, tmp_path
+):
+    assert trusted_run_record(state, tmp_path / "trusted-repository").state == state
 
 
 @pytest.mark.parametrize(
@@ -342,10 +346,13 @@ def test_run_record_accepts_each_state_at_trusted_deserialization_boundary(state
 )
 def test_trusted_run_record_construction_rejects_invalid_schema_version(
     schema_version,
+    tmp_path,
 ):
     with pytest.raises(ValueError, match="Unsupported run record schema version"):
         replace(
-            trusted_run_record(WorkflowState.PREPARING),
+            trusted_run_record(
+                WorkflowState.PREPARING, tmp_path / "trusted-repository"
+            ),
             schema_version=schema_version,
         )
 
@@ -354,9 +361,11 @@ def test_trusted_run_record_construction_rejects_invalid_schema_version(
     "state",
     (WorkflowState.HUMAN_REQUIRED, WorkflowState.FAILED),
 )
-def test_terminal_stop_requires_typed_reason(state):
+def test_terminal_stop_requires_typed_reason(state, tmp_path):
     with pytest.raises(ValueError, match="require stop_reason"):
-        trusted_run_record(WorkflowState.PREPARING).transition_to(
+        trusted_run_record(
+            WorkflowState.PREPARING, tmp_path / "trusted-repository"
+        ).transition_to(
             state,
             updated_timestamp="2026-09-11T13:05:13Z",
         )
@@ -394,8 +403,12 @@ def test_terminal_stop_requires_typed_reason(state):
         ),
     ],
 )
-def test_terminal_stop_record_rejects_missing_or_inconsistent_evidence(patch, message):
-    data = trusted_run_record(WorkflowState.FAILED).to_dict()
+def test_terminal_stop_record_rejects_missing_or_inconsistent_evidence(
+    patch, message, tmp_path
+):
+    data = trusted_run_record(
+        WorkflowState.FAILED, tmp_path / "trusted-repository"
+    ).to_dict()
     data.update(patch)
 
     with pytest.raises(RunError, match=message):
@@ -841,7 +854,9 @@ def test_run_record_stop_reason_requires_exact_fields_without_rewriting(
     message,
 ):
     record_path = tmp_path / "run.json"
-    data = trusted_run_record(WorkflowState.FAILED).to_dict()
+    data = trusted_run_record(
+        WorkflowState.FAILED, tmp_path / "trusted-repository"
+    ).to_dict()
     stop_reason = data["stop_reason"]
     assert isinstance(stop_reason, dict)
     mutate(stop_reason)
@@ -1063,7 +1078,7 @@ def test_ticket_id_is_sanitized_for_paths():
     assert sanitize_ticket_id("...") == "ticket"
 
 
-def trusted_run_record(state: WorkflowState) -> RunRecord:
+def trusted_run_record(state: WorkflowState, repository_path: Path) -> RunRecord:
     stop_reason = terminal_stop_reason(state)
     return RunRecord.from_dict(
         {
@@ -1078,7 +1093,7 @@ def trusted_run_record(state: WorkflowState) -> RunRecord:
             "baseline_sha": "abc123",
             "current_correction_round": 0,
             "current_review_round": 0,
-            "resolved_policy": trusted_resolved_policy(),
+            "resolved_policy": trusted_resolved_policy(repository_path),
             "terminal_reason": None if stop_reason is None else stop_reason.message,
             "stop_reason": (
                 None
@@ -1095,7 +1110,7 @@ def trusted_run_record(state: WorkflowState) -> RunRecord:
     )
 
 
-def trusted_resolved_policy() -> dict[str, object]:
+def trusted_resolved_policy(repository_path: Path) -> dict[str, object]:
     digest = "0" * 64
     declared = [
         "diagnostic-artifact-capture",
@@ -1114,7 +1129,7 @@ def trusted_resolved_policy() -> dict[str, object]:
     return {
         "schema_version": RESOLVED_RUN_POLICY_SCHEMA_VERSION,
         "target_repository": {
-            "path": "C:/trusted/repository",
+            "path": str(repository_path.resolve()),
             "protected_branches": ["main"],
         },
         "tasks": {
@@ -1154,7 +1169,7 @@ def trusted_resolved_policy() -> dict[str, object]:
                 "payload": {
                     "model": "test-model",
                     "reasoning_effort": "high",
-                    "executable": "C:/trusted/codex",
+                    "executable": str(repository_path.resolve() / "codex"),
                     "cli_version": "test-codex 1.0",
                     "ephemeral": True,
                 },

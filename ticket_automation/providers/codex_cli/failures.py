@@ -49,10 +49,7 @@ def map_failure(
     *,
     tree_termination_confirmed: bool | None = True,
 ) -> AgentFailureCategory:
-    if (
-        tree_termination_confirmed is False
-        and reason is not CodexFailureReason.TIMEOUT
-    ):
+    if tree_termination_confirmed is False and reason is not CodexFailureReason.TIMEOUT:
         return AgentFailureCategory.INVOCATION_CLEANUP_UNCERTAIN
     return _FAILURE_CATEGORIES[reason]
 

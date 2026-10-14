@@ -1,0 +1,14 @@
+# Exact development and PEP 517/660 build-tool resolution.
+# Regeneration and cross-platform verification are documented in README.md.
+colorama==0.4.6 ; sys_platform == "win32"
+editables==0.5
+hatchling==1.32.4
+iniconfig==2.3.0
+packaging==26.3
+pathspec==1.1.1
+pluggy==1.6.0
+Pygments==2.21.0
+pytest==9.1.1
+ruff==0.17.0
+tomlkit==0.15.1
+trove-classifiers==2026.9.21.13

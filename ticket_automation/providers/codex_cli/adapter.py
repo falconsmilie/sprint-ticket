@@ -127,11 +127,13 @@ class CodexCliAgentExecutor:
         configuration_directory: Path | None = None,
         runner: CodexProcessRunner | None = None,
         clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.settings = validate_codex_cli_settings(settings)
         self.configuration_directory = configuration_directory
         self.runner = runner or SubprocessCodexRunner()
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._monotonic = monotonic or time.monotonic
 
     def execute(
         self,
@@ -235,13 +237,14 @@ class CodexCliAgentExecutor:
         overall_deadline = (
             None
             if request.policy.timeout_seconds is None
-            else time.monotonic() + request.policy.timeout_seconds + CLEANUP_SECONDS
+            else self._monotonic() + request.policy.timeout_seconds + CLEANUP_SECONDS
         )
         try:
             with (
                 external_scratch_environment(
                     request.repository_path,
                     cleanup_deadline=overall_deadline,
+                    clock=self._monotonic,
                 ) as environment,
                 process_capture_environment(paths) as capture_paths,
             ):
@@ -266,7 +269,7 @@ class CodexCliAgentExecutor:
                     on_invocation_start,
                     on_started=lambda: process_started.__setitem__(0, True),
                 )
-                runner_started = time.monotonic()
+                runner_started = self._monotonic()
                 try:
                     process = self.runner.run(
                         command,
@@ -298,10 +301,12 @@ class CodexCliAgentExecutor:
                         stdout_observed_tail=error.result.stdout_observed_tail,
                         stderr_observed_tail=error.result.stderr_observed_tail,
                         deadline=overall_deadline,
+                        clock=self._monotonic,
                     )
                     diagnostic_bytes, diagnostic, _ = _read_scratch_result(
                         scratch_result,
                         deadline=overall_deadline,
+                        clock=self._monotonic,
                     )
                     _write_scratch_diagnostic(paths, diagnostic_bytes, diagnostic)
                     process_metadata = _process_evidence_metadata(
@@ -338,13 +343,15 @@ class CodexCliAgentExecutor:
                             stdout_capture_complete=False,
                             stderr_capture_complete=False,
                             deadline=overall_deadline,
+                            clock=self._monotonic,
                         )
                         diagnostic_bytes, diagnostic, _ = _read_scratch_result(
                             scratch_result,
                             deadline=overall_deadline,
+                            clock=self._monotonic,
                         )
                         _write_scratch_diagnostic(paths, diagnostic_bytes, diagnostic)
-                        elapsed = max(0.0, time.monotonic() - runner_started)
+                        elapsed = max(0.0, self._monotonic() - runner_started)
                         process_metadata = _process_evidence_metadata(
                             CodexProcessEvidence(
                                 work_timeout_seconds=request.policy.timeout_seconds,
@@ -398,6 +405,7 @@ class CodexCliAgentExecutor:
                 raw_result_bytes, raw_result, result_read_error = _read_scratch_result(
                     scratch_result,
                     deadline=overall_deadline,
+                    clock=self._monotonic,
                 )
                 if raw_result_bytes is not None and raw_result is None:
                     write_diagnostic_result_bytes(paths, raw_result_bytes)
@@ -418,11 +426,10 @@ class CodexCliAgentExecutor:
                     stdout_observed_tail=process.stdout_observed_tail,
                     stderr_observed_tail=process.stderr_observed_tail,
                     deadline=overall_deadline,
+                    clock=self._monotonic,
                 )
                 output_publication_truncated = publication.truncated
-                output_publication_deadline_exhausted = (
-                    publication.deadline_exhausted
-                )
+                output_publication_deadline_exhausted = publication.deadline_exhausted
         except CodexScratchDirectoryError as error:
             write_process_output(paths, stdout="", stderr=f"{error}\n")
             return self._failure(

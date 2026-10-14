@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.32.4"]
 build-backend = "hatchling.build"
 
 [project]
@@ -14,8 +14,8 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "pytest",
-    "ruff",
+    "pytest==9.1.1",
+    "ruff==0.17.0",
 ]
 
 [project.scripts]
@@ -23,3 +23,18 @@ ticket-automation = "ticket_automation.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["ticket_automation"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["DTZ", "RUF100"]
+
+[tool.ruff.format]
+indent-style = "space"
+line-ending = "auto"
+quote-style = "double"

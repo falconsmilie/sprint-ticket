@@ -317,10 +317,7 @@ def run_owned_process(
                 monotonic=monotonic,
             )
             if not isinstance(error, Exception):
-                if (
-                    not cleanup.tree_termination_confirmed
-                    or not cleanup.output_drained
-                ):
+                if not cleanup.tree_termination_confirmed or not cleanup.output_drained:
                     error.add_note("Owned process cleanup could not be confirmed.")
                 raise
             return OwnedProcessResult(
@@ -441,8 +438,7 @@ def _cleanup_contained_process(
                 except (OSError, RuntimeError):
                     pass
     reaped = (
-        _reap_process(process, deadline=process_deadline, monotonic=monotonic)
-        or reaped
+        _reap_process(process, deadline=process_deadline, monotonic=monotonic) or reaped
     )
     active = _containment_active(containment)
     output_drained = _finish_output_collection(
@@ -523,9 +519,7 @@ def _join_collectors(
         if not active:
             return
         for collector in active:
-            collector.thread.join(
-                min(_POLL_SECONDS, max(0.0, deadline - monotonic()))
-            )
+            collector.thread.join(min(_POLL_SECONDS, max(0.0, deadline - monotonic())))
 
 
 def _cancel_blocked_windows_thread(thread: threading.Thread) -> bool:

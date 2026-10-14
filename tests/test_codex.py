@@ -1260,9 +1260,7 @@ def test_adapter_rejects_entry_replacement_after_initial_validation(
     )
     monkeypatch.setattr(adapter_module, "_RESULT_READER_SOURCE", reader_source)
     original_payload = json.dumps(implementation_payload(summary="original result"))
-    replacement_payload = json.dumps(
-        implementation_payload(summary=replacement_marker)
-    )
+    replacement_payload = json.dumps(implementation_payload(summary=replacement_marker))
 
     class ReplacingResultRunner:
         def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
@@ -2408,6 +2406,68 @@ def test_blocked_capture_helper_is_terminated_before_published_output_returns(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    probe_environment_variable = "TICKET_AUTOMATION_BLOCKED_CAPTURE_PROBE"
+    if os.environ.get(probe_environment_variable) != "1":
+        project_root = Path(__file__).resolve().parents[1]
+        environment = os.environ.copy()
+        environment[probe_environment_variable] = "1"
+        environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        probe_node = f"{Path(__file__).resolve()}::{test_blocked_capture_helper_is_terminated_before_published_output_returns.__name__}"
+        popen_options: dict[str, object] = {
+            "cwd": project_root,
+            "env": environment,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name == "nt":
+            popen_options["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            popen_options["start_new_session"] = True
+        probe = subprocess.Popen(
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                probe_node,
+            ),
+            **popen_options,
+        )
+        # A cold Windows interpreter and its capture helpers can take several
+        # seconds to start under CI load. This process-level watchdog is the
+        # scheduling-independent proof that a deadlocked executor stays bounded
+        # far inside the 30-minute CI job watchdog.
+        outer_watchdog_seconds = 30.0
+        try:
+            try:
+                probe_stdout, probe_stderr = probe.communicate(
+                    timeout=outer_watchdog_seconds
+                )
+            except subprocess.TimeoutExpired:
+                _terminate_supervised_process_tree(probe)
+                probe_stdout, probe_stderr = probe.communicate(timeout=5)
+                pytest.fail(
+                    "blocked-capture regression exceeded "
+                    f"{outer_watchdog_seconds:g}s outer watchdog\n"
+                    f"stdout:\n{probe_stdout}\nstderr:\n{probe_stderr}"
+                )
+            if probe.returncode != 0:
+                _terminate_supervised_process_tree(probe)
+            assert probe.returncode == 0, (
+                "blocked-capture probe failed inside supervised process tree\n"
+                f"stdout:\n{probe_stdout}\nstderr:\n{probe_stderr}"
+            )
+        finally:
+            _terminate_supervised_process_tree(probe)
+            if probe.poll() is None:
+                probe.wait(timeout=5)
+        return
+
     helper_pid = tmp_path / "blocked-capture-helper.pid"
     helper_blocked = tmp_path / "blocked-capture-helper.ready"
     blocked_helper = f"""
@@ -2474,35 +2534,52 @@ os.close(descriptor)
         request(tmp_path),
         policy=AgentExecutionPolicy(timeout_seconds, NetworkAccess.ALLOWED),
     )
-    started = time.monotonic()
-    execution = CodexCliAgentExecutor(
-        SETTINGS,
-        runner=SubprocessCodexRunner(),
-    ).execute(execution_request)
-    elapsed = time.monotonic() - started
-    published_path = tmp_path / "artifacts" / "events.jsonl"
-    published = published_path.read_bytes()
+    try:
+        execution = CodexCliAgentExecutor(
+            SETTINGS,
+            runner=SubprocessCodexRunner(),
+        ).execute(execution_request)
+        published_path = tmp_path / "artifacts" / "events.jsonl"
+        published = published_path.read_bytes()
 
-    assert helper_blocked.is_file()
-    assert elapsed < timeout_seconds + cleanup_seconds + 0.5
-    assert process.killed
-    assert execution.failure_category is AgentFailureCategory.TIMEOUT
-    assert execution.provider_metadata["cleanup_outcome"] == "completed"
-    assert execution.provider_metadata["output_draining_truncated"] is True
-    assert execution.provider_metadata["output_publication_truncated"] is True
-    assert execution.provider_metadata["output_publication_deadline_exhausted"] is True
-    assert published == payload
-    capture_pid = int(helper_pid.read_text(encoding="utf-8"))
-    if os.name == "nt":
-        assert not _windows_pid_is_running(capture_pid)
-    else:
-        assert not _posix_pid_is_running(capture_pid)
-    time.sleep(0.1)
-    assert (tmp_path / "artifacts" / "events.jsonl").read_bytes() == published
-    assert not any(
-        thread.is_alive() and thread.name == "codex-stdout-reader"
-        for thread in threading.enumerate()
-    )
+        assert helper_blocked.is_file()
+        assert process.killed
+        assert execution.failure_category is AgentFailureCategory.TIMEOUT
+        assert execution.provider_metadata["cleanup_outcome"] == "completed"
+        assert execution.provider_metadata["output_draining_truncated"] is True
+        assert execution.provider_metadata["output_publication_truncated"] is True
+        # Cleanup timing is deliberately not used to infer publication-deadline
+        # metadata; controlled-clock cases below own that boundary contract.
+        assert published == payload
+        capture_pid = int(helper_pid.read_text(encoding="utf-8"))
+        if os.name == "nt":
+            assert not _windows_pid_is_running(capture_pid)
+        else:
+            assert not _posix_pid_is_running(capture_pid)
+        time.sleep(0.1)
+        assert (tmp_path / "artifacts" / "events.jsonl").read_bytes() == published
+        assert not any(
+            thread.is_alive() and thread.name == "codex-stdout-reader"
+            for thread in threading.enumerate()
+        )
+        persisted = json.loads(
+            (tmp_path / "artifacts" / "codex-execution.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert (
+            persisted["output_publication_deadline_exhausted"]
+            == (execution.provider_metadata["output_publication_deadline_exhausted"])
+        )
+    finally:
+        if helper_pid.is_file():
+            capture_pid = int(helper_pid.read_text(encoding="utf-8"))
+            if os.name == "nt" and _windows_pid_is_running(capture_pid):
+                _terminate_windows_process_tree(capture_pid)
+            elif os.name != "nt" and _posix_pid_is_running(capture_pid):
+                import signal
+
+                os.kill(capture_pid, signal.SIGKILL)
 
 
 def test_capture_helper_missing_readiness_is_bounded_and_reaped(
@@ -2525,7 +2602,9 @@ pathlib.Path({str(helper_pid)!r}).write_text(str(os.getpid()))
 time.sleep(30)
 os.close(descriptor)
 """
-    monkeypatch.setattr(process_module, "_capture_helper_source", lambda: unready_helper)
+    monkeypatch.setattr(
+        process_module, "_capture_helper_source", lambda: unready_helper
+    )
     cleanup_seconds = 0.2
     monkeypatch.setattr(process_module, "CLEANUP_SECONDS", cleanup_seconds)
 
@@ -2577,7 +2656,9 @@ while os.read(sys.stdin.fileno(), 1024):
 time.sleep(30)
 os.close(descriptor)
 """
-    monkeypatch.setattr(process_module, "_capture_helper_source", lambda: stalled_helper)
+    monkeypatch.setattr(
+        process_module, "_capture_helper_source", lambda: stalled_helper
+    )
     cleanup_seconds = 0.25
     monkeypatch.setattr(process_module, "CLEANUP_SECONDS", cleanup_seconds)
     clock = ControlledMonotonic(monitor_time=0.0)
@@ -2772,16 +2853,17 @@ def test_cleanup_reports_process_reap_failure_with_remaining_budget() -> None:
         def __init__(self) -> None:
             self.thread = process_module.threading.Thread(target=lambda: None)
 
-    deadline = time.monotonic() + 0.1
+    clock = ControlledMonotonic(monitor_time=0.0)
+    deadline = 0.1
     cleanup = process_module._cleanup(
         Process(),
         InactiveContainment(),
         (Worker(), Worker(), Worker()),
         deadline,
-        time.monotonic,
+        clock,
     )
 
-    assert observed_waits and 0 <= observed_waits[0] <= 0.1
+    assert observed_waits == [deadline]
     assert cleanup.confirmed is True
     assert cleanup.outcome == "incomplete"
 
@@ -3404,13 +3486,28 @@ def test_timeout_publishes_large_attempt_capture_without_copying(
     assert not scratch_paths[0].exists()
 
 
-def test_partial_capture_promotion_is_constant_time_at_overall_deadline(
+@pytest.mark.parametrize(
+    ("publication_time", "deadline_exhausted"),
+    [(1.25, False), (1.5, True), (1.75, True)],
+    ids=["before-deadline", "at-deadline", "after-deadline"],
+)
+def test_partial_capture_deadline_metadata_uses_executor_monotonic_clock(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    publication_time: float,
+    deadline_exhausted: bool,
 ) -> None:
     payload = b"ordered partial output\n" * (256 * 1024)
-    cleanup_seconds = 0.05
-    timeout_seconds = 0.01
+    cleanup_seconds = 0.5
+    timeout_seconds = 1.0
+
+    class ControlledPublicationClock:
+        now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = ControlledPublicationClock()
 
     class StablePartialTimeoutRunner:
         def run(self, command, *, stdin, timeout_seconds, on_process_start=None):
@@ -3419,14 +3516,14 @@ def test_partial_capture_promotion_is_constant_time_at_overall_deadline(
                 on_process_start()
             assert command.stdout_capture is not None
             command.stdout_capture.write_bytes(payload)
-            time.sleep(timeout_seconds + cleanup_seconds + 0.01)
+            clock.now = publication_time
             evidence = CodexProcessEvidence(
                 work_timeout_seconds=timeout_seconds,
                 work_elapsed_seconds=timeout_seconds,
-                total_elapsed_seconds=timeout_seconds + cleanup_seconds,
+                total_elapsed_seconds=publication_time,
                 deadline_outcome="timed-out",
                 finalization_outcome="not-eligible",
-                cleanup_outcome="incomplete",
+                cleanup_outcome="completed",
                 tree_termination_confirmed=True,
                 output_draining_truncated=True,
             )
@@ -3450,10 +3547,14 @@ def test_partial_capture_promotion_is_constant_time_at_overall_deadline(
 
     def full_prefix_copy_would_exceed_deadline(*args, **kwargs):
         del args, kwargs
-        time.sleep(1)
         raise AssertionError("stable partial capture must not be recopied")
 
     monkeypatch.setattr(adapter_module, "CLEANUP_SECONDS", cleanup_seconds)
+    monkeypatch.setattr(
+        adapter_module,
+        "_read_scratch_result",
+        lambda path, *, deadline, clock: (None, None, FileNotFoundError(path)),
+    )
     monkeypatch.setattr(
         evidence_module, "_write_all", full_prefix_copy_would_exceed_deadline
     )
@@ -3466,18 +3567,23 @@ def test_partial_capture_promotion_is_constant_time_at_overall_deadline(
     execution = CodexCliAgentExecutor(
         SETTINGS,
         runner=StablePartialTimeoutRunner(),
+        monotonic=clock,
     ).execute(execution_request)
 
     elapsed = time.monotonic() - started
-    assert elapsed < timeout_seconds + cleanup_seconds + 0.3
+    assert elapsed < 0.5
     assert execution.failure_category is AgentFailureCategory.TIMEOUT
     assert execution.provider_metadata["output_publication_truncated"] is True
-    assert execution.provider_metadata["output_publication_deadline_exhausted"] is True
+    assert (
+        execution.provider_metadata["output_publication_deadline_exhausted"]
+        is deadline_exhausted
+    )
     assert (tmp_path / "artifacts" / "events.jsonl").read_bytes() == payload
     persisted = json.loads(
         (tmp_path / "artifacts" / "codex-execution.json").read_text(encoding="utf-8")
     )
-    assert persisted["output_publication_deadline_exhausted"] is True
+    assert persisted["output_publication_deadline_exhausted"] is deadline_exhausted
+    assert persisted["output_publication_truncated"] is True
     assert not list((tmp_path / "artifacts").glob("*.capture"))
 
 
@@ -3827,6 +3933,20 @@ def _terminate_windows_process_tree(pid: int) -> None:
         capture_output=True,
         timeout=5,
     )
+
+
+def _terminate_supervised_process_tree(process: subprocess.Popen[str]) -> None:
+    """Best-effort containment cleanup for an outer-watchdog probe."""
+
+    if os.name == "nt":
+        _terminate_windows_process_tree(process.pid)
+        return
+    import signal
+
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX process groups")

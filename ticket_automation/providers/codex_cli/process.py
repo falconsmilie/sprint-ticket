@@ -710,7 +710,9 @@ class _StreamWorker:
         self.capture_revoked.set()
         with self.state_lock:
             output = self.capture_sink
-        if already_revoked and bool(output is None or getattr(output, "stopped", False)):
+        if already_revoked and bool(
+            output is None or getattr(output, "stopped", False)
+        ):
             return
         abort = getattr(output, "abort", None)
         if abort is not None:
@@ -1854,9 +1856,7 @@ def _cleanup(
         if not hasattr(worker, "cancel"):
             cancellation_results.append(True)
         elif isinstance(worker, _StreamWorker):
-            cancellation_results.append(
-                worker.cancel(deadline=deadline, clock=clock)
-            )
+            cancellation_results.append(worker.cancel(deadline=deadline, clock=clock))
         else:
             cancellation_results.append(worker.cancel())
     initial_join_deadline = min(deadline, clock() + 0.05)
@@ -2134,11 +2134,7 @@ def _open_capture(
 ) -> object | None:
     """Open a killable isolated primary sink through the transport-test seam."""
 
-    return (
-        None
-        if path is None
-        else _CaptureSink(path, deadline=deadline, clock=clock)
-    )
+    return None if path is None else _CaptureSink(path, deadline=deadline, clock=clock)
 
 
 def _close_captures(
@@ -2163,9 +2159,7 @@ def _close_captures(
             except TypeError:
                 value = operation()
             results[index] = (
-                bool(value)
-                if force
-                else bool(getattr(capture, "stopped", True))
+                bool(value) if force else bool(getattr(capture, "stopped", True))
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             results[index] = False

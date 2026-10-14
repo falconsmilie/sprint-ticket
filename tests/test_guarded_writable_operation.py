@@ -771,9 +771,7 @@ def test_writable_launch_is_persisted_before_executor_returns_or_raises(
             assert on_invocation_start is not None
             self.calls += 1
             on_invocation_start()
-            [active] = load_attempt_records(
-                execution_request.artifact_layout.run_root
-            )
+            [active] = load_attempt_records(execution_request.artifact_layout.run_root)
             assert active.status.value == "STARTED"
             assert active.process_started is True
             observed_started = True
