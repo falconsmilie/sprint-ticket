@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 import ticket_automation.git as git_module
 from tests.helpers import GIT, create_git_repo, run_git
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
+
+_SPECIAL_FILENAMES = (
+    "résumé.txt",
+    "space name.txt",
+    *(
+        ()
+        if os.name == "nt"
+        else (
+            "tab\tname.txt",
+            "line\nname.txt",
+            'quote"name.txt',
+            "back\\slash.txt",
+        )
+    ),
+)
 
 
 @pytest.mark.skipif(
@@ -36,6 +53,36 @@ def test_changed_files_relative_to_baseline(tmp_path):
     run_git(repository.path, "add", "file.txt", "added.txt")
 
     assert set(repository.changed_files(baseline)) == {"added.txt", "file.txt"}
+
+
+@pytest.mark.skipif(
+    GIT is None, reason="git executable is required for Git inspection tests"
+)
+@pytest.mark.parametrize("quote_path", ("true", "false"))
+@pytest.mark.parametrize("filename", _SPECIAL_FILENAMES)
+def test_filename_lists_preserve_native_path_identity(
+    tmp_path,
+    quote_path,
+    filename,
+):
+    repo = create_git_repo(tmp_path / "repo")
+    repository = GitRepository(repo)
+    baseline = repository.head_sha()
+    run_git(repo, "config", "core.quotePath", quote_path)
+    path = repo / filename
+    path.write_text("new\n", encoding="utf-8")
+
+    assert repository.untracked_files() == (filename,)
+    snapshot = WorkspaceSnapshot.capture(repository)
+    assert snapshot.inspection_complete
+    assert snapshot.untracked_paths == (filename,)
+
+    run_git(repo, "add", "--", filename)
+    assert repository.staged_files() == (filename,)
+    assert repository.changed_files(baseline) == (filename,)
+
+    path.write_text("updated\n", encoding="utf-8")
+    assert repository.unstaged_files() == (filename,)
 
 
 @pytest.mark.skipif(

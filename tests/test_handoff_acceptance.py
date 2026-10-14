@@ -686,3 +686,29 @@ def test_final_patch_capture_replaces_a_hardlink_without_mutating_its_target(
     assert destination.read_text(encoding="utf-8").startswith("diff --git")
     assert not os.path.samefile(external, destination)
     assert reference.path == destination
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize("quote_path", ("true", "false"))
+def test_final_patch_capture_includes_untracked_unicode_filename(
+    tmp_path: Path,
+    quote_path: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    baseline_sha = run_git(repository, "rev-parse", "HEAD")
+    run_git(repository, "config", "core.quotePath", quote_path)
+    repository.joinpath("résumé.txt").write_text(
+        "curriculum vitae\n",
+        encoding="utf-8",
+    )
+    destination = tmp_path / "run" / "final.patch"
+
+    FileSystemFinalPatchCapture().capture(
+        FinalPatchCaptureRequest(
+            repository_path=repository,
+            baseline_sha=baseline_sha,
+            destination=destination,
+        )
+    )
+
+    assert "+curriculum vitae" in destination.read_text(encoding="utf-8")

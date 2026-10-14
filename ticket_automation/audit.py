@@ -51,7 +51,9 @@ def git_no_index_diff(repo_path: Path, file_path: str, *, stats: bool) -> str:
             raise GitCommandError(
                 "git diff --no-index did not return textual stdout/stderr."
             )
-        if result.returncode in (0, 1):
+        if result.returncode == 0:
+            return result.stdout
+        if result.returncode == 1 and result.stdout and not result.stderr.strip():
             return result.stdout
         last_result = result
     assert last_result is not None

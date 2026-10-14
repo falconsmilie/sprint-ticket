@@ -664,7 +664,7 @@ def _relative_path(path: Path, repository_path: Path) -> str:
 
 
 def _canonical_path(value: str) -> str:
-    canonical = value.replace("\\", "/")
+    canonical = value.replace("\\", "/") if os.name == "nt" else value
     while canonical.startswith("./"):
         canonical = canonical[2:]
     return canonical or "."

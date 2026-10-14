@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .process_output import run_human_text_command
+from .process_output import (
+    decode_human_output,
+    run_binary_command,
+    run_human_text_command,
+)
 
 _MUTATING_SUBCOMMANDS = frozenset(
     {
@@ -80,12 +85,13 @@ class GitRepository:
         raise _command_error(result)
 
     def unstaged_files(self) -> tuple[str, ...]:
-        output = _git(self.path, ("diff", "--name-only", "--")).stdout
-        return _split_lines(output)
+        return _git_path_list(self.path, ("diff", "--name-only", "-z", "--"))
 
     def untracked_files(self) -> tuple[str, ...]:
-        output = _git(self.path, ("ls-files", "--others", "--exclude-standard")).stdout
-        return _split_lines(output)
+        return _git_path_list(
+            self.path,
+            ("ls-files", "-z", "--others", "--exclude-standard"),
+        )
 
     def status_short(self) -> str:
         return _git(self.path, ("status", "--short")).stdout
@@ -99,8 +105,10 @@ class GitRepository:
         raise _command_error(result)
 
     def staged_files(self) -> tuple[str, ...]:
-        output = _git(self.path, ("diff", "--cached", "--name-only", "--")).stdout
-        return _split_lines(output)
+        return _git_path_list(
+            self.path,
+            ("diff", "--cached", "--name-only", "-z", "--"),
+        )
 
     def staged_diff(self) -> str:
         return _git(
@@ -135,8 +143,10 @@ class GitRepository:
 
     def changed_files(self, baseline_sha: str) -> tuple[str, ...]:
         baseline = _validate_baseline_sha(baseline_sha)
-        output = _git(self.path, ("diff", "--name-only", baseline, "--")).stdout
-        return _split_lines(output)
+        return _git_path_list(
+            self.path,
+            ("diff", "--name-only", "-z", baseline, "--"),
+        )
 
     def diff(self, baseline_sha: str) -> str:
         baseline = _validate_baseline_sha(baseline_sha)
@@ -150,15 +160,7 @@ class GitRepository:
 def _git(
     repo_path: Path, args: Iterable[str], *, check: bool = True
 ) -> GitCommandResult:
-    argv = tuple(args)
-    if not argv:
-        raise ValueError("Git inspection command cannot be empty.")
-    if argv[0] in _MUTATING_SUBCOMMANDS:
-        raise ValueError(
-            f"Git subcommand is not available in read-only V1 support: {argv[0]}"
-        )
-
-    command = ("git", *argv)
+    command = _git_command(args)
     completed = run_human_text_command(command, cwd=repo_path)
     result = GitCommandResult(
         argv=command,
@@ -171,6 +173,32 @@ def _git(
     return result
 
 
+def _git_path_list(repo_path: Path, args: Iterable[str]) -> tuple[str, ...]:
+    command = _git_command(args)
+    completed = run_binary_command(command, cwd=repo_path)
+    if completed.returncode != 0:
+        raise _command_error(
+            GitCommandResult(
+                argv=command,
+                returncode=completed.returncode,
+                stdout=decode_human_output(completed.stdout),
+                stderr=decode_human_output(completed.stderr),
+            )
+        )
+    return _split_nul_paths(completed.stdout)
+
+
+def _git_command(args: Iterable[str]) -> tuple[str, ...]:
+    argv = tuple(args)
+    if not argv:
+        raise ValueError("Git inspection command cannot be empty.")
+    if argv[0] in _MUTATING_SUBCOMMANDS:
+        raise ValueError(
+            f"Git subcommand is not available in read-only V1 support: {argv[0]}"
+        )
+    return ("git", *argv)
+
+
 def _command_error(result: GitCommandResult) -> GitCommandError:
     message = result.stderr.strip() or result.stdout.strip() or "no output"
     command = " ".join(result.argv)
@@ -179,8 +207,19 @@ def _command_error(result: GitCommandResult) -> GitCommandError:
     )
 
 
-def _split_lines(output: str) -> tuple[str, ...]:
-    return tuple(line for line in output.splitlines() if line)
+def _split_nul_paths(output: bytes) -> tuple[str, ...]:
+    if not output:
+        return ()
+    if not output.endswith(b"\0"):
+        raise GitCommandError(
+            "Git machine-readable filename output was not NUL-terminated."
+        )
+    encoded_paths = output[:-1].split(b"\0")
+    if any(not path for path in encoded_paths):
+        raise GitCommandError(
+            "Git machine-readable filename output contained an empty path."
+        )
+    return tuple(os.fsdecode(path) for path in encoded_paths)
 
 
 def _validate_baseline_sha(baseline_sha: str) -> str:

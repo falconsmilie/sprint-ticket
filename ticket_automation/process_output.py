@@ -27,6 +27,14 @@ class TextProcessResult:
     stderr: str
 
 
+@dataclass(frozen=True)
+class BinaryProcessResult:
+    args: Any
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
 def decode_human_output(value: str | bytes | None) -> str:
     if value is None:
         return ""
@@ -74,14 +82,39 @@ def run_human_text_command(
     )
 
 
+def run_binary_command(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float | None = None,
+) -> BinaryProcessResult:
+    completed = subprocess.run(
+        tuple(args),
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=False,
+        timeout=timeout,
+        shell=False,
+    )
+    return BinaryProcessResult(
+        args=completed.args,
+        returncode=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )
+
+
 def _normalize_newlines(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
 __all__ = [
+    "BinaryProcessResult",
     "ProcessOutputDecodeError",
     "TextProcessResult",
     "decode_human_output",
     "decode_protocol_output",
+    "run_binary_command",
     "run_human_text_command",
 ]
