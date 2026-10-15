@@ -47,6 +47,7 @@ def _workspace(**changes) -> WorkspaceSnapshot:
         "untracked_file_hashes": (),
         "environment_roots": (),
         "inspection_complete": True,
+        "has_unstaged_changes": False,
     }
     values.update(changes)
     return WorkspaceSnapshot(**values)

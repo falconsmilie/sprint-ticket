@@ -16,6 +16,7 @@ from tests.helpers import (
 from ticket_automation.application.ports.preflight import PreflightStatus
 from ticket_automation.composition import prepare_production_agents
 from ticket_automation.git import GitRepository
+from ticket_automation.git_safety import WorkspaceSnapshot
 from ticket_automation.locking import canonical_repository_identity
 from ticket_automation.preflight import run_preflight as combine_preflight
 
@@ -46,6 +47,34 @@ def test_clean_feature_branch_passes(tmp_path):
 
     assert result.passed
     assert check(result, "Branch").message == "feature/example"
+
+
+@pytest.mark.skipif(
+    GIT is None, reason="git executable is required for preflight tests"
+)
+def test_git_clean_autocrlf_checkout_passes_while_physical_drift_is_detected(
+    tmp_path,
+):
+    repo = create_git_repo(tmp_path / "repo")
+    tracked = repo / "file.txt"
+    run_git(repo, "config", "core.autocrlf", "true")
+    tracked.write_bytes(b"initial\r\n")
+    assert run_git(repo, "status", "--porcelain=v1") == ""
+
+    crlf_snapshot = WorkspaceSnapshot.capture(GitRepository(repo))
+    result = configured_preflight(make_config(repo))
+
+    assert result.passed
+    assert crlf_snapshot.inspection_complete
+    assert crlf_snapshot.has_unstaged_changes is False
+
+    tracked.write_bytes(b"initial\n")
+    lf_snapshot = WorkspaceSnapshot.capture(GitRepository(repo))
+
+    assert crlf_snapshot.tracked_diff_sha256 != lf_snapshot.tracked_diff_sha256
+    assert {change.name for change in crlf_snapshot.compare(lf_snapshot)} == {
+        "tracked-diff"
+    }
 
 
 @pytest.mark.skipif(
