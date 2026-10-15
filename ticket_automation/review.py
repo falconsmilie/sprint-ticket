@@ -19,6 +19,7 @@ from .application.agent_execution import (
     RepositoryAccess,
     required_execution_capabilities,
 )
+from .application.prompt_rendering import substitute_prompt_placeholders
 from .attempts import (
     AttemptMetadata,
     StageAttempt,
@@ -632,9 +633,7 @@ def _render_review_prompt(
             "Review prompt template is missing placeholders: "
             + ", ".join(sorted(missing))
         )
-    for placeholder, value in replacements.items():
-        template = template.replace(placeholder, value)
-    return template
+    return substitute_prompt_placeholders(template, replacements)
 
 
 def _read_snapshotted_ticket(

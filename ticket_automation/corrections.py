@@ -33,6 +33,7 @@ from .application.guarded_writable_operation import (
     format_writable_failure_audit,
     format_writable_guard_stop,
 )
+from .application.prompt_rendering import substitute_prompt_placeholders
 from .attempts import (
     AttemptMetadata,
     StageAttempt,
@@ -760,9 +761,7 @@ def render_correction_prompt(
             "Correction prompt template is missing placeholders: "
             + ", ".join(sorted(missing))
         )
-    for placeholder, value in replacements.items():
-        template = template.replace(placeholder, value)
-    return template
+    return substitute_prompt_placeholders(template, replacements)
 
 
 def _finish(

@@ -16,6 +16,9 @@ other schema versions are unsupported and are not modified or deleted.
 Prompts and result schemas ship inside the `ticket_automation` package. The
 scripted provider and provider contract fixtures remain test-only support and
 are not registered by the production composition root.
+Runner-owned prompt placeholders are expanded once in the original template.
+Inserted ticket text, summaries, verification evidence, correction tickets, and
+repository context remain opaque and are never scanned for more placeholders.
 
 Run resume and status now reject traversal IDs, linked run directories, and run
 records whose identity does not match their directory. Attempt-ledger writes are
