@@ -56,7 +56,7 @@ SprintTicket does not install or own pytest, ruff, pyright, or any other
 target-project verification tool. Its own development tools are in the `dev`
 dependency group and are resolved exactly in `requirements-dev.lock`.
 
-See [architecture boundaries](docs/architecture.md), [provider contract testing](docs/provider-contract-testing.md), and [release notes](docs/release-notes.md).
+See [architecture boundaries](docs/architecture.md), [final patch contract and replay](docs/final-patch.md), [provider contract testing](docs/provider-contract-testing.md), and [release notes](docs/release-notes.md).
 
 ## Development and validation
 
@@ -221,8 +221,10 @@ Attempt directory numbers are monotonically increasing. `attempt.json` records
 the phase, status, before/after workspace fingerprints, process-start status,
 timestamps, and result/execution paths. Codex prompts, raw events, stderr, and
 typed results live with the attempt that produced them. Verification stdout and
-stderr live once in its typed result; there is no parallel human log. The only
-human-readable patch is the final `final.patch`.
+stderr live once in its typed result; there is no parallel human log.
+`final.patch` is the one authoritative patch artifact. It is an exact byte
+artifact and can contain Git binary payloads or non-UTF-8 text; `report.md` is
+its human-readable view and records the artifact's SHA-256 and byte count.
 
 Workspace-guard evidence is recorded in the writable execution metadata.
 There are no per-round patch or `.stat` copies, duplicate Codex result files,

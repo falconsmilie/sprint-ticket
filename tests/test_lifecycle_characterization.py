@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import FrozenInstanceError, dataclass, replace
@@ -53,6 +54,7 @@ from ticket_automation.infrastructure.final_patch import FileSystemFinalPatchCap
 from ticket_automation.models import AttemptPhase, StopCategory, WorkflowState
 from ticket_automation.presentation.reporting import (
     collect_report_context,
+    generate_terminal_report_best_effort,
     run_report_stage,
 )
 from ticket_automation.review import run_review_stage
@@ -508,6 +510,48 @@ def test_required_review_finding_creates_correction_work(
         for attempt in agent_attempts
         if attempt.execution
     } == {"codex-cli"}
+
+
+def test_non_utf8_and_binary_handoff_reports_exact_patch_reference(
+    tmp_path,
+    monkeypatch,
+):
+    workspace = build_lifecycle_workspace(tmp_path)
+    codex_runner = configure_fake_codex_actions(
+        monkeypatch,
+        tmp_path,
+        "binary-nonutf",
+        "review-pass",
+    )
+
+    result = run_ticket_lifecycle(
+        workspace.config,
+        workspace.ticket,
+        runs_dir=workspace.runs_dir,
+        **make_run_dependencies(workspace.config, process_runner=codex_runner),
+        verification_runner=ScriptedVerificationRunner([0, 0]),
+        clock=TickingClock(),
+    )
+
+    assert result.run_record.state is WorkflowState.READY_FOR_HUMAN
+    final_patch = result.run_dir / "final.patch"
+    before = final_patch.read_bytes()
+    digest = hashlib.sha256(before).hexdigest()
+    assert b"GIT binary patch" in before
+    with pytest.raises(UnicodeDecodeError):
+        before.decode("utf-8")
+
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert f"SHA-256 `{digest}`, {len(before)} bytes" in report
+    assert "[final.patch](final.patch)" in report
+    assert "Diff line counts: +1 / -1" in report
+
+    run_report_stage(result.run_dir)
+    assert generate_terminal_report_best_effort(result.run_dir) == (
+        result.run_dir / "report.md"
+    )
+
+    assert final_patch.read_bytes() == before
 
 
 def test_review_finding_outside_correction_scope_remains_human_required(
@@ -1275,19 +1319,19 @@ def test_terminal_report_rejects_run_replacement_during_patch_read(
 
     final_patch = reporting.run_dir / "final.patch"
     moved_run = tmp_path / "original-report-run"
-    original_read_text = Path.read_text
+    original_read_bytes = Path.read_bytes
     replaced = False
 
     def replace_run_after_patch_read(path, *args, **kwargs):
         nonlocal replaced
-        value = original_read_text(path, *args, **kwargs)
+        value = original_read_bytes(path, *args, **kwargs)
         if not replaced and path == final_patch:
             reporting.run_dir.rename(moved_run)
             shutil.copytree(moved_run, reporting.run_dir)
             replaced = True
         return value
 
-    monkeypatch.setattr(Path, "read_text", replace_run_after_patch_read)
+    monkeypatch.setattr(Path, "read_bytes", replace_run_after_patch_read)
 
     with pytest.raises(RunOwnershipError, match="ownership was lost|replaced"):
         run_report_stage(

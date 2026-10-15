@@ -11,7 +11,7 @@ from ticket_automation.audit import (
     git_no_index_diff,
 )
 from ticket_automation.git import GitCommandError, GitRepository
-from ticket_automation.process_output import TextProcessResult
+from ticket_automation.process_output import BinaryProcessResult
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required for audit tests")
@@ -25,9 +25,9 @@ def test_unicode_untracked_file_is_represented_in_baseline_diff(tmp_path):
     patch = diff_including_untracked(repository, baseline)
     stats = diff_stats_including_untracked(repository, baseline)
 
-    assert isinstance(patch, str)
-    assert "diff --git a/unicode.txt b/unicode.txt" in patch
-    assert f"+{contents.rstrip()}" in patch
+    assert isinstance(patch, bytes)
+    assert b"diff --git a/unicode.txt b/unicode.txt" in patch
+    assert f"+{contents.rstrip()}".encode() in patch
     assert "unicode.txt" in stats
 
 
@@ -46,7 +46,7 @@ def test_unicode_filename_is_used_as_native_path_in_audit(tmp_path, quote_path):
     stats = diff_stats_including_untracked(repository, baseline)
 
     assert changed_files == (filename,)
-    assert "+curriculum vitae" in patch
+    assert b"+curriculum vitae" in patch
     assert stats
 
 
@@ -60,42 +60,63 @@ def test_binary_untracked_file_has_safe_diff_representation(tmp_path):
     patch = diff_including_untracked(repository, baseline)
     stats = diff_stats_including_untracked(repository, baseline)
 
-    assert isinstance(patch, str)
-    assert "payload.bin" in patch
+    assert isinstance(patch, bytes)
+    assert b"payload.bin" in patch
+    assert b"GIT binary patch" in patch
     assert "payload.bin" in stats
 
 
 def test_no_index_diff_raises_controlled_error_instead_of_returning_none(
     monkeypatch, tmp_path
 ):
-    def fake_run(command, *, cwd):
-        del command, cwd
-        return TextProcessResult(
+    def fake_run(command, *, cwd, **kwargs):
+        del command, cwd, kwargs
+        return BinaryProcessResult(
             args=("git", "diff", "--no-index"),
             returncode=1,
             stdout=None,  # type: ignore[arg-type]
-            stderr="",
+            stderr=b"",
         )
 
-    monkeypatch.setattr(audit_module, "run_human_text_command", fake_run)
+    monkeypatch.setattr(audit_module, "run_binary_command", fake_run)
+    monkeypatch.setattr(
+        audit_module,
+        "_reject_current_content_transformations",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        audit_module,
+        "_require_supported_untracked_entry",
+        lambda *args, **kwargs: None,
+    )
 
-    with pytest.raises(GitCommandError, match="textual stdout/stderr"):
-        git_no_index_diff(tmp_path, "file.txt", stats=False)
+    with pytest.raises(GitCommandError, match="failed with exit code 1"):
+        git_no_index_diff(tmp_path, "file.txt")
 
 
 def test_no_index_diff_rejects_exit_one_without_difference_output(
     monkeypatch, tmp_path
 ):
-    def fake_run(command, *, cwd):
-        del cwd
-        return TextProcessResult(
+    def fake_run(command, *, cwd, **kwargs):
+        del cwd, kwargs
+        return BinaryProcessResult(
             args=tuple(command),
             returncode=1,
-            stdout="",
-            stderr="fatal: path does not exist",
+            stdout=b"",
+            stderr=b"fatal: path does not exist",
         )
 
-    monkeypatch.setattr(audit_module, "run_human_text_command", fake_run)
+    monkeypatch.setattr(audit_module, "run_binary_command", fake_run)
+    monkeypatch.setattr(
+        audit_module,
+        "_reject_current_content_transformations",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        audit_module,
+        "_require_supported_untracked_entry",
+        lambda *args, **kwargs: None,
+    )
 
     with pytest.raises(GitCommandError, match="path does not exist"):
-        git_no_index_diff(tmp_path, "missing.txt", stats=False)
+        git_no_index_diff(tmp_path, "missing.txt")

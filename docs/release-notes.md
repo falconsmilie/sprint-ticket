@@ -1,5 +1,20 @@
 # Release notes
 
+## Lossless final patch evidence
+
+`final.patch` is now captured and atomically published as raw Git patch bytes.
+Tracked physical bytes are represented through a temporary external Git index,
+untracked additions use binary-capable no-index patches, and both paths disable
+external diff and textconv helpers. Binary payloads, non-UTF-8 text, exact line
+endings, empty files, Git executable modes, and supported symbolic links can be
+replayed from the recorded baseline without changing the target index, HEAD,
+branch, or source files. SHA-256 and size references cover the exact persisted
+bytes. Reporting reads the artifact as bytes, counts only textual hunk lines,
+and never treats a decoding error as a failed handoff.
+
+See [the final patch contract](final-patch.md) for controlled replay settings
+and explicit unsupported cases.
+
 ## Provider-neutral architecture
 
 This release completes the provider-boundary migration. Configuration assigns

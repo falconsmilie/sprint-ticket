@@ -153,6 +153,11 @@ class ScriptedCodexRunner:
                 command.cwd.joinpath(target).write_text(
                     "implemented by fake codex\n", encoding="utf-8"
                 )
+            elif action == "binary-nonutf":
+                command.cwd.joinpath("file.txt").write_bytes(b"implemented:\xff\r\n")
+                command.cwd.joinpath("payload.bin").write_bytes(
+                    b"\x00binary\x8d\xff\x00"
+                )
             elif action == "staging-change":
                 command.cwd.joinpath("file.txt").write_text(
                     "staged by fake codex\n", encoding="utf-8"

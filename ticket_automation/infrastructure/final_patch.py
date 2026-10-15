@@ -10,7 +10,7 @@ from ..application.ports.handoff import (
 )
 from ..audit import diff_including_untracked
 from ..git import GitRepository
-from ..persistence import atomic_write_text
+from ..persistence import atomic_write_bytes
 from ..run_ownership import RunOwnershipError
 
 
@@ -20,7 +20,6 @@ class FileSystemFinalPatchCapture:
             GitRepository(request.repository_path),
             request.baseline_sha,
         )
-        encoded = patch.encode("utf-8")
         if request.run_ownership is not None:
             run_dir = request.run_ownership.validate()
             destination = request.run_ownership.validate_descendant(request.destination)
@@ -28,13 +27,13 @@ class FileSystemFinalPatchCapture:
                 raise RunOwnershipError(
                     "Final patch destination does not match its configured run owner."
                 )
-        atomic_write_text(request.destination, patch)
+        atomic_write_bytes(request.destination, patch)
         if request.run_ownership is not None:
             request.run_ownership.validate_descendant(request.destination)
         return FinalPatchReference(
             path=request.destination,
-            sha256=hashlib.sha256(encoded).hexdigest(),
-            size_bytes=len(encoded),
+            sha256=hashlib.sha256(patch).hexdigest(),
+            size_bytes=len(patch),
         )
 
 

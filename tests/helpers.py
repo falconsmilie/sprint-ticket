@@ -265,6 +265,10 @@ elif action in {"modify", "modify-correction"}:
     target = "file.txt" if action == "modify" else "correction.txt"
     pathlib.Path(target).write_text("implemented by fake codex\n", encoding="utf-8")
     emit_result(implementation_result("COMPLETED"))
+elif action == "binary-nonutf":
+    pathlib.Path("file.txt").write_bytes(b"implemented:\xff\r\n")
+    pathlib.Path("payload.bin").write_bytes(b"\x00binary\x8d\xff\x00")
+    emit_result(implementation_result("COMPLETED"))
 elif action == "untracked":
     pathlib.Path("added.txt").write_text("new file from fake codex\n", encoding="utf-8")
     emit_result(implementation_result("COMPLETED"))
@@ -364,6 +368,7 @@ def create_git_repo(repo: Path, *, branch: str = "feature/example") -> Path:
     run_git(repo, "init")
     run_git(repo, "config", "user.email", "ticket-automation@example.test")
     run_git(repo, "config", "user.name", "Ticket Automation")
+    run_git(repo, "config", "core.autocrlf", "false")
     (repo / "file.txt").write_text("initial\n", encoding="utf-8")
     run_git(repo, "add", "file.txt")
     run_git(repo, "commit", "-m", "initial")

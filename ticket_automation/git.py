@@ -145,16 +145,48 @@ class GitRepository:
         baseline = _validate_baseline_sha(baseline_sha)
         return _git_path_list(
             self.path,
-            ("diff", "--name-only", "-z", baseline, "--"),
+            (
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                baseline,
+                "--",
+            ),
         )
 
-    def diff(self, baseline_sha: str) -> str:
+    def diff(self, baseline_sha: str) -> bytes:
         baseline = _validate_baseline_sha(baseline_sha)
-        return _git(self.path, ("diff", "--no-ext-diff", baseline, "--")).stdout
+        return _git_bytes(
+            self.path,
+            (
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                baseline,
+                "--",
+            ),
+        )
 
     def diff_stats(self, baseline_sha: str) -> str:
         baseline = _validate_baseline_sha(baseline_sha)
-        return _git(self.path, ("diff", "--stat", baseline, "--")).stdout
+        return _git(
+            self.path,
+            (
+                "diff",
+                "--stat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                baseline,
+                "--",
+            ),
+        ).stdout
 
 
 def _git(
@@ -171,6 +203,21 @@ def _git(
     if check and result.returncode != 0:
         raise _command_error(result)
     return result
+
+
+def _git_bytes(repo_path: Path, args: Iterable[str]) -> bytes:
+    command = _git_command(args)
+    completed = run_binary_command(command, cwd=repo_path)
+    if completed.returncode != 0:
+        raise _command_error(
+            GitCommandResult(
+                argv=command,
+                returncode=completed.returncode,
+                stdout=decode_human_output(completed.stdout),
+                stderr=decode_human_output(completed.stderr),
+            )
+        )
+    return completed.stdout
 
 
 def _git_path_list(repo_path: Path, args: Iterable[str]) -> tuple[str, ...]:

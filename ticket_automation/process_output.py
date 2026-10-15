@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,15 +87,19 @@ def run_binary_command(
     *,
     cwd: Path,
     timeout: float | None = None,
+    stdin: bytes | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> BinaryProcessResult:
     completed = subprocess.run(
         tuple(args),
         cwd=cwd,
         check=False,
         capture_output=True,
+        input=stdin,
         text=False,
         timeout=timeout,
         shell=False,
+        env=env,
     )
     return BinaryProcessResult(
         args=completed.args,

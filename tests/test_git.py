@@ -97,8 +97,8 @@ def test_diff_and_stats_relative_to_baseline(tmp_path):
     diff = repository.diff(baseline)
     stats = repository.diff_stats(baseline)
 
-    assert "diff --git a/file.txt b/file.txt" in diff
-    assert "+changed" in diff
+    assert b"diff --git a/file.txt b/file.txt" in diff
+    assert b"+changed" in diff
     assert "file.txt" in stats
 
 

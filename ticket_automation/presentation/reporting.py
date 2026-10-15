@@ -7,6 +7,7 @@ asking this renderer to describe the result.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -122,6 +123,8 @@ class ControllerReportView:
     git_safety: GitSafetyStatus
     latest_writable_attempt: AttemptRecord | None
     final_patch_path: str
+    final_patch_sha256: str | None
+    final_patch_size_bytes: int | None
     final_report_path: str
 
 
@@ -221,12 +224,12 @@ def run_report_stage(
         )
     final_patch_path = run_path / FINAL_PATCH_FILE
     try:
-        patch_text = (
-            final_patch_path.read_text(encoding="utf-8")
+        patch_bytes = (
+            final_patch_path.read_bytes()
             if run_ownership is None
             else run_ownership.read_descendant(
                 final_patch_path,
-                lambda source: source.read_text(encoding="utf-8"),
+                lambda source: source.read_bytes(),
             )
         )
     except OSError as error:
@@ -236,7 +239,8 @@ def run_report_stage(
     context = collect_report_context(
         run_path,
         run_record,
-        patch_text=patch_text,
+        patch_bytes=patch_bytes,
+        persisted_patch=True,
         run_ownership=run_ownership,
     )
     final_report_path = run_path / FINAL_REPORT_FILE
@@ -276,20 +280,21 @@ def generate_terminal_report_best_effort(
         )
         try:
             final_patch_path = run_path / FINAL_PATCH_FILE
-            patch_text = (
-                final_patch_path.read_text(encoding="utf-8")
+            patch_bytes = (
+                final_patch_path.read_bytes()
                 if run_ownership is None
                 else run_ownership.read_descendant(
                     final_patch_path,
-                    lambda source: source.read_text(encoding="utf-8"),
+                    lambda source: source.read_bytes(),
                 )
             )
         except OSError:
-            patch_text = ""
+            patch_bytes = None
         context = collect_report_context(
             run_path,
             record,
-            patch_text=patch_text,
+            patch_bytes=patch_bytes,
+            persisted_patch=patch_bytes is not None,
             run_ownership=run_ownership,
         )
         path = run_path / FINAL_REPORT_FILE
@@ -305,7 +310,8 @@ def collect_report_context(
     run_dir: Path | str,
     run_record: RunRecord,
     *,
-    patch_text: str | None = None,
+    patch_bytes: bytes | None = None,
+    persisted_patch: bool = False,
     run_ownership: RunOwnership | None = None,
 ) -> ReportViewModel:
     run_path = Path(run_dir)
@@ -313,7 +319,9 @@ def collect_report_context(
         run_path = run_ownership.validate_run_path(run_path)
     repository = GitRepository(Path(run_record.target_repository_path))
     patch = (
-        patch_text if patch_text is not None else _diff_or_empty(repository, run_record)
+        patch_bytes
+        if patch_bytes is not None
+        else _diff_or_empty(repository, run_record)
     )
     records = load_attempt_records(run_path, run_ownership=run_ownership)
     attempts = tuple(
@@ -391,6 +399,10 @@ def collect_report_context(
                 run_ownership=run_ownership,
             ),
             final_patch_path=FINAL_PATCH_FILE,
+            final_patch_sha256=(
+                hashlib.sha256(patch).hexdigest() if persisted_patch else None
+            ),
+            final_patch_size_bytes=len(patch) if persisted_patch else None,
             final_report_path=FINAL_REPORT_FILE,
         ),
         agent=AgentReportView(
@@ -429,11 +441,18 @@ def render_final_report(context: ReportViewModel) -> str:
         f"- Staging empty: {_yes_no(safety.staging_ok)}",
         f"- Changed files: {len(controller.changed_files)}",
         f"- Diff line counts: +{controller.additions} / -{controller.deletions}",
-        f"- Final patch: {controller.final_patch_path}",
+        f"- Final patch: [{controller.final_patch_path}]({controller.final_patch_path})",
         "",
         "## Attempts",
         "",
     ]
+    if controller.final_patch_sha256 is not None:
+        lines.insert(
+            len(lines) - 3,
+            "- Final patch evidence: "
+            f"SHA-256 `{controller.final_patch_sha256}`, "
+            f"{controller.final_patch_size_bytes} bytes",
+        )
     for attempt in controller.attempts:
         lines.append(
             f"- {attempt.sequence:03d} {attempt.phase.value}: {attempt.status.value}"
@@ -485,17 +504,23 @@ def inspect_git_safety(run_record: RunRecord) -> GitSafetyStatus:
     )
 
 
-def count_patch_changes(patch_text: str) -> tuple[int, int]:
-    additions = sum(
-        1
-        for line in patch_text.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    )
-    deletions = sum(
-        1
-        for line in patch_text.splitlines()
-        if line.startswith("-") and not line.startswith("---")
-    )
+def count_patch_changes(patch_bytes: bytes) -> tuple[int, int]:
+    additions = 0
+    deletions = 0
+    in_hunk = False
+    for line in patch_bytes.splitlines():
+        if line.startswith(b"diff --git "):
+            in_hunk = False
+        elif line.startswith(b"@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith(b"+"):
+            additions += 1
+        elif in_hunk and line.startswith(b"-"):
+            deletions += 1
+        elif in_hunk and not (
+            line.startswith(b" ") or line == b"\\ No newline at end of file"
+        ):
+            in_hunk = False
     return additions, deletions
 
 
@@ -683,11 +708,11 @@ def _attempt_view(
     )
 
 
-def _diff_or_empty(repository: GitRepository, record: RunRecord) -> str:
+def _diff_or_empty(repository: GitRepository, record: RunRecord) -> bytes:
     try:
         return diff_including_untracked(repository, record.baseline_sha)
     except (GitCommandError, OSError, ValueError):
-        return ""
+        return b""
 
 
 def _changed_files_or_empty(
