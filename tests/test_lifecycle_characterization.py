@@ -1623,6 +1623,42 @@ def test_final_handoff_rejects_patch_capture_failure(tmp_path, monkeypatch):
     assert reporting.before_workspace_fingerprint is not None
 
 
+def test_active_ambiguous_filter_prevents_ready_for_human(tmp_path, monkeypatch):
+    workspace = build_lifecycle_workspace(tmp_path)
+    workspace.repository.joinpath(".gitattributes").write_bytes(
+        b"file.txt filter=unset\n"
+    )
+    run_git(workspace.repository, "add", ".gitattributes")
+    run_git(workspace.repository, "commit", "-m", "configure ambiguous filter")
+    run_git(workspace.repository, "config", "filter.unset.clean", "false")
+    run_git(workspace.repository, "config", "filter.unset.required", "true")
+    codex_runner = configure_fake_codex_actions(
+        monkeypatch,
+        tmp_path,
+        "modify",
+        "review-pass",
+    )
+    dependencies = make_run_dependencies(
+        workspace.config,
+        process_runner=codex_runner,
+    )
+
+    result = run_ticket_lifecycle(
+        workspace.config,
+        workspace.ticket,
+        runs_dir=workspace.runs_dir,
+        **dependencies,
+        verification_runner=ScriptedVerificationRunner([0, 0]),
+        clock=TickingClock(),
+    )
+
+    assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
+    assert result.run_record.stop_reason is not None
+    assert result.run_record.stop_reason.category is StopCategory.SAFETY_VIOLATION
+    assert "filter=unset" in result.run_record.terminal_reason
+    assert not (result.run_dir / "final.patch").exists()
+
+
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
 def test_reporting_attempt_write_failure_cannot_reclassify_handoff_decision(
     tmp_path,
@@ -1778,6 +1814,54 @@ def test_final_handoff_rejects_workspace_change_during_patch_capture(
         clock=TickingClock(),
     )
 
+    assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
+    assert result.run_record.stop_reason is not None
+    assert result.run_record.stop_reason.category is StopCategory.SAFETY_VIOLATION
+    assert "Workspace changed while" in result.run_record.terminal_reason
+
+
+def test_final_handoff_rejects_autocrlf_equivalent_physical_change_after_capture(
+    tmp_path,
+    monkeypatch,
+):
+    workspace = build_lifecycle_workspace(tmp_path)
+    run_git(workspace.repository, "config", "core.autocrlf", "true")
+    codex_runner = configure_fake_codex_actions(
+        monkeypatch,
+        tmp_path,
+        "binary-nonutf",
+        "review-pass",
+    )
+    captured_bytes = b""
+
+    class NormalizingPatchCapture:
+        def capture(self, request: FinalPatchCaptureRequest) -> FinalPatchReference:
+            nonlocal captured_bytes
+            reference = FileSystemFinalPatchCapture().capture(request)
+            captured_bytes = request.repository_path.joinpath("file.txt").read_bytes()
+            request.repository_path.joinpath("file.txt").write_bytes(
+                captured_bytes.replace(b"\r\n", b"\n")
+            )
+            return reference
+
+    dependencies = make_run_dependencies(
+        workspace.config,
+        process_runner=codex_runner,
+    )
+    dependencies["final_patch_capture"] = NormalizingPatchCapture()
+    result = run_ticket_lifecycle(
+        workspace.config,
+        workspace.ticket,
+        runs_dir=workspace.runs_dir,
+        **dependencies,
+        verification_runner=ScriptedVerificationRunner([0, 0]),
+        clock=TickingClock(),
+    )
+
+    assert captured_bytes == b"implemented:\xff\r\n"
+    assert workspace.repository.joinpath("file.txt").read_bytes() == (
+        b"implemented:\xff\n"
+    )
     assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
     assert result.run_record.stop_reason is not None
     assert result.run_record.stop_reason.category is StopCategory.SAFETY_VIOLATION

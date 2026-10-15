@@ -43,6 +43,43 @@ def test_tracked_modification_changes_fingerprint(tmp_path):
     assert {change.name for change in before.compare(after)} == {"tracked-diff"}
 
 
+def test_tracked_identity_distinguishes_autocrlf_equivalent_physical_bytes(
+    tmp_path,
+):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    tracked = repository.path / "file.txt"
+    run_git(repository.path, "config", "core.autocrlf", "true")
+
+    tracked.write_bytes(b"same physical text\n")
+    lf_snapshot = WorkspaceSnapshot.capture(repository)
+    tracked.write_bytes(b"same physical text\r\n")
+    crlf_snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert lf_snapshot.inspection_complete
+    assert crlf_snapshot.inspection_complete
+    assert lf_snapshot.has_unstaged_changes
+    assert crlf_snapshot.has_unstaged_changes
+    assert lf_snapshot.tracked_diff_sha256 != crlf_snapshot.tracked_diff_sha256
+    assert {change.name for change in lf_snapshot.compare(crlf_snapshot)} == {
+        "tracked-diff"
+    }
+
+
+def test_physical_tracked_identity_is_stable_for_mixed_non_utf8_content(tmp_path):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+    run_git(repository.path, "config", "core.autocrlf", "true")
+    repository.path.joinpath("file.txt").write_bytes(
+        b"non-utf8:\xff\r\nmixed\nwithout-final"
+    )
+
+    first = WorkspaceSnapshot.capture(repository)
+    second = WorkspaceSnapshot.capture(repository)
+
+    assert first.inspection_complete
+    assert first.tracked_diff_sha256 == second.tracked_diff_sha256
+    assert first.matches(second)
+
+
 def test_untracked_path_addition_and_removal_change_fingerprint(tmp_path):
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     before = WorkspaceSnapshot.capture(repository)
@@ -512,7 +549,7 @@ def test_inspection_error_is_explicit_and_never_matches(monkeypatch, tmp_path):
         "head_sha",
         "staged_files",
         "staged_diff",
-        "tracked_diff",
+        "has_unstaged_changes",
         "untracked_files",
     ],
 )
@@ -532,6 +569,30 @@ def test_each_git_inspection_failure_marks_snapshot_incomplete(
 
     assert not snapshot.inspection_complete
     assert any(method_name in error for error in snapshot.inspection_errors)
+
+
+def test_physical_tracked_inspection_failure_marks_snapshot_incomplete(
+    monkeypatch,
+    tmp_path,
+):
+    repository = GitRepository(create_git_repo(tmp_path / "repo"))
+
+    def fail_inspection(repository, baseline_sha):
+        del repository, baseline_sha
+        raise GitCommandError("synthetic physical tracked failure")
+
+    monkeypatch.setattr(
+        git_safety_module,
+        "physical_tracked_diff",
+        fail_inspection,
+    )
+
+    snapshot = WorkspaceSnapshot.capture(repository)
+
+    assert not snapshot.inspection_complete
+    assert any(
+        "physical tracked failure" in error for error in snapshot.inspection_errors
+    )
 
 
 def test_untracked_content_read_failure_marks_snapshot_incomplete(
@@ -613,6 +674,7 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
         untracked_file_modes=(("z.txt", "100755"), ("a.txt", "100644")),
         environment_roots=("z-env", "a-env"),
         inspection_complete=True,
+        has_unstaged_changes=False,
     )
 
     assert snapshot.inspection_complete
@@ -627,10 +689,11 @@ def test_trusted_snapshot_construction_is_canonical_and_immutable(tmp_path):
     expected_json = (
         '{"branch":"feature/example","environment_roots":["a-env","z-env"],'
         '"format":"ticket_automation.workspace_snapshot",'
+        '"has_unstaged_changes":false,'
         f'"head_sha":"{"a" * 40}","inspection_complete":true,'
         '"inspection_errors":[],"repository_path":'
         f"{json.dumps(snapshot.repository_path.as_posix())},"
-        '"schema_version":2,'
+        '"schema_version":3,'
         f'"staged_diff_sha256":"{empty_hash}",'
         '"staged_paths":["a.py","z.py"],'
         f'"tracked_diff_sha256":"{empty_hash}",'
@@ -659,6 +722,8 @@ def test_workspace_snapshot_preserves_legacy_positional_inspection_errors(tmp_pa
         (),
         True,
         ("legacy inspection error",),
+        (),
+        False,
     )
 
     assert snapshot.inspection_errors == ("legacy inspection error",)
@@ -708,6 +773,7 @@ def test_invalid_trusted_construction_is_forced_incomplete(
         untracked_file_modes=(("file.txt", "100644"),),
         environment_roots=(),
         inspection_complete=True,
+        has_unstaged_changes=False,
     )
 
     invalid = replace(

@@ -5,7 +5,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os import devnull
 from pathlib import Path
 
@@ -37,6 +37,25 @@ class _IndexEntry:
     mode: str
     object_id: str
     path: str
+    skip_worktree: bool = field(default=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _RepositoryPathInspection:
+    physical_path: Path
+    ancestor_states: tuple[tuple[Path, os.stat_result], ...]
+    blocking_ancestor: str | None = None
+    blocking_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class _CapturedRepositoryEntry:
+    repository_path: Path
+    physical_path: Path
+    ancestor_states: tuple[tuple[Path, os.stat_result], ...]
+    entry_state: os.stat_result
+    mode: str
+    content: bytes
 
 
 def diff_including_untracked(
@@ -55,6 +74,7 @@ def diff_including_untracked(
             repository.path,
             baseline,
             tracked,
+            untracked_paths=untracked,
             environment=environment,
         )
         changed_regular_paths = _changed_regular_paths(baseline, desired)
@@ -70,6 +90,7 @@ def diff_including_untracked(
         _reject_content_transformations(
             repository.path,
             (*changed_regular_paths, *untracked_regular_paths),
+            baseline_sha=baseline_sha,
             baseline_environment=environment,
         )
         tracked_patch = _tracked_patch(
@@ -80,8 +101,39 @@ def diff_including_untracked(
         )
 
     sections = [tracked_patch]
-    sections.extend(git_no_index_diff(repository.path, path) for path in untracked)
+    sections.extend(
+        git_no_index_diff(repository.path, path)
+        for path in untracked
+        if path not in desired
+    )
     return _join_git_sections(sections)
+
+
+def physical_tracked_diff(
+    repository: GitRepository,
+    baseline_sha: str,
+) -> bytes:
+    """Return a raw-byte tracked diff for workspace identity checks."""
+
+    with tempfile.TemporaryDirectory(
+        prefix="ticket-automation-workspace-diff-"
+    ) as root:
+        environment = _temporary_git_environment(repository.path, Path(root))
+        baseline = _baseline_entries(repository.path, baseline_sha)
+        untracked = repository.untracked_files()
+        desired = _physical_tracked_entries(
+            repository.path,
+            baseline,
+            _tracked_entries(repository.path),
+            untracked_paths=untracked,
+            environment=environment,
+        )
+        return _tracked_patch(
+            repository.path,
+            baseline_sha,
+            desired,
+            environment=environment,
+        )
 
 
 def diff_stats_including_untracked(
@@ -106,6 +158,7 @@ def changed_files_including_untracked(
             repository.path,
             baseline,
             _tracked_entries(repository.path),
+            untracked_paths=untracked,
             environment=environment,
         )
     tracked_changes = (
@@ -126,7 +179,7 @@ def _git_no_index_stats(repo_path: Path, file_path: str) -> str:
 
 
 def _git_no_index(repo_path: Path, file_path: str, *, stats: bool) -> bytes:
-    _require_supported_untracked_entry(repo_path, file_path)
+    captured = _require_supported_untracked_entry(repo_path, file_path)
     null_candidates = (
         ("/dev/null",) if devnull == "/dev/null" else ("/dev/null", devnull)
     )
@@ -139,6 +192,9 @@ def _git_no_index(repo_path: Path, file_path: str, *, stats: bool) -> bytes:
             "-c",
             "core.eol=lf",
             "diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--binary",
             "--full-index",
             "--no-ext-diff",
@@ -150,6 +206,8 @@ def _git_no_index(repo_path: Path, file_path: str, *, stats: bool) -> bytes:
             command.append("--stat")
         command.extend(("--", null_path, file_path))
         result = run_binary_command(command, cwd=repo_path)
+        if captured is not None:
+            _require_captured_entry_unchanged(file_path, captured)
         if result.returncode == 1 and _valid_no_index_difference(result, stats=stats):
             return result.stdout
         if result.returncode == 0 and not result.stdout and not result.stderr:
@@ -221,11 +279,21 @@ def _baseline_entries(repo_path: Path, baseline_sha: str) -> dict[str, _IndexEnt
 
 
 def _tracked_entries(repo_path: Path) -> dict[str, _IndexEntry]:
-    result = _run_git(repo_path, ("ls-files", "--stage", "-z", "--"))
+    result = _run_git(repo_path, ("ls-files", "--stage", "-v", "-z", "--"))
     entries: dict[str, _IndexEntry] = {}
     for item in _nul_items(result.stdout, description="tracked index"):
+        if len(item) < 3 or item[1:2] != b" ":
+            raise GitCommandError(
+                "Git returned a tracked index entry without a valid state tag."
+            )
+        tag = item[:1]
+        if tag.upper() not in {b"H", b"S", b"M"}:
+            raise GitCommandError(
+                "Cannot safely inspect tracked index state with unexpected "
+                f"ls-files tag {os.fsdecode(tag)!r}."
+            )
         try:
-            metadata, encoded_path = item.split(b"\t", 1)
+            metadata, encoded_path = item[2:].split(b"\t", 1)
             mode, object_id, stage = metadata.decode("ascii").split(" ")
         except (UnicodeDecodeError, ValueError) as error:
             raise GitCommandError(
@@ -238,7 +306,12 @@ def _tracked_entries(repo_path: Path) -> dict[str, _IndexEntry]:
             )
         if path in entries:
             raise GitCommandError(f"Git returned duplicate tracked entry {path!r}.")
-        entries[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
+        entries[path] = _IndexEntry(
+            mode=mode,
+            object_id=object_id,
+            path=path,
+            skip_worktree=tag.upper() == b"S",
+        )
     return entries
 
 
@@ -247,9 +320,14 @@ def _physical_tracked_entries(
     baseline: Mapping[str, _IndexEntry],
     tracked: Mapping[str, _IndexEntry],
     *,
+    untracked_paths: Iterable[str],
     environment: Mapping[str, str],
 ) -> dict[str, _IndexEntry]:
     desired: dict[str, _IndexEntry] = {}
+    replacement_ancestors: set[str] = set()
+    symlink_placeholders = any(
+        entry.mode == _SYMLINK_MODE for entry in tracked.values()
+    ) and _uses_symlink_placeholders(repo_path)
     baseline_gitlinks = {
         path: entry for path, entry in baseline.items() if entry.mode == _GITLINK_MODE
     }
@@ -279,10 +357,20 @@ def _physical_tracked_entries(
                 f"Cannot capture tracked entry {path!r} with unsupported Git mode "
                 f"{entry.mode}."
             )
-        physical = repo_path / path
+        inspection = _inspect_repository_path(repo_path, path)
+        if inspection.blocking_ancestor is not None:
+            if inspection.blocking_kind == "missing":
+                if entry.skip_worktree:
+                    desired[path] = entry
+            else:
+                replacement_ancestors.add(inspection.blocking_ancestor)
+            continue
+        physical = inspection.physical_path
         try:
             details = physical.lstat()
         except FileNotFoundError:
+            if entry.skip_worktree:
+                desired[path] = entry
             continue
         if _is_reparse_point(details) and not stat.S_ISLNK(details.st_mode):
             raise GitCommandError(
@@ -295,10 +383,144 @@ def _physical_tracked_entries(
             physical,
             display_path=path,
             tracked_mode=entry.mode,
+            symlink_placeholder=(entry.mode == _SYMLINK_MODE and symlink_placeholders),
+        )
+        _require_unchanged_ancestors(path, inspection.ancestor_states)
+        object_id = _hash_blob(repo_path, content, environment=environment)
+        desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
+
+    for path in sorted(replacement_ancestors & set(untracked_paths)):
+        mode, content = _read_repository_entry(
+            repo_path,
+            path,
+            tracked_mode=None,
         )
         object_id = _hash_blob(repo_path, content, environment=environment)
         desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
     return desired
+
+
+def _inspect_repository_path(
+    repo_path: Path,
+    path: str,
+) -> _RepositoryPathInspection:
+    relative = Path(path)
+    if (
+        not path
+        or relative.is_absolute()
+        or bool(relative.drive)
+        or any(part in {os.curdir, os.pardir} for part in relative.parts)
+    ):
+        raise GitCommandError(f"Git returned unsafe repository-relative path {path!r}.")
+
+    ancestor_states: list[tuple[Path, os.stat_result]] = []
+    candidate = repo_path
+    for index, component in enumerate(relative.parts[:-1]):
+        candidate /= component
+        ancestor_path = Path(*relative.parts[: index + 1]).as_posix()
+        try:
+            details = candidate.lstat()
+        except FileNotFoundError:
+            return _RepositoryPathInspection(
+                physical_path=repo_path / relative,
+                ancestor_states=tuple(ancestor_states),
+                blocking_ancestor=ancestor_path,
+                blocking_kind="missing",
+            )
+        if _is_reparse_point(details) and not stat.S_ISLNK(details.st_mode):
+            raise GitCommandError(
+                f"Cannot capture {path!r}: repository-relative parent "
+                f"{ancestor_path!r} is an unsupported reparse point."
+            )
+        if stat.S_ISLNK(details.st_mode):
+            return _RepositoryPathInspection(
+                physical_path=repo_path / relative,
+                ancestor_states=tuple(ancestor_states),
+                blocking_ancestor=ancestor_path,
+                blocking_kind="symbolic link",
+            )
+        if not stat.S_ISDIR(details.st_mode):
+            if not stat.S_ISREG(details.st_mode):
+                raise GitCommandError(
+                    f"Cannot capture {path!r}: repository-relative parent "
+                    f"{ancestor_path!r} is an unsupported special entry."
+                )
+            return _RepositoryPathInspection(
+                physical_path=repo_path / relative,
+                ancestor_states=tuple(ancestor_states),
+                blocking_ancestor=ancestor_path,
+                blocking_kind="regular file",
+            )
+        ancestor_states.append((candidate, details))
+
+    return _RepositoryPathInspection(
+        physical_path=repo_path / relative,
+        ancestor_states=tuple(ancestor_states),
+    )
+
+
+def _require_unchanged_ancestors(
+    display_path: str,
+    ancestor_states: tuple[tuple[Path, os.stat_result], ...],
+) -> None:
+    for ancestor, initial in ancestor_states:
+        current = ancestor.lstat()
+        if (
+            _is_reparse_point(current)
+            or not stat.S_ISDIR(current.st_mode)
+            or not _same_entry_state(initial, current)
+        ):
+            raise OSError(
+                f"Repository-relative parent of {display_path!r} changed while "
+                "it was captured."
+            )
+
+
+def _read_repository_entry(
+    repo_path: Path,
+    path: str,
+    *,
+    tracked_mode: str | None,
+) -> tuple[str, bytes]:
+    captured = _capture_repository_entry(
+        repo_path,
+        path,
+        tracked_mode=tracked_mode,
+    )
+    return captured.mode, captured.content
+
+
+def _capture_repository_entry(
+    repo_path: Path,
+    path: str,
+    *,
+    tracked_mode: str | None,
+) -> _CapturedRepositoryEntry:
+    inspection = _inspect_repository_path(repo_path, path)
+    if inspection.blocking_ancestor is not None:
+        raise GitCommandError(
+            f"Cannot capture {path!r}: repository-relative parent "
+            f"{inspection.blocking_ancestor!r} is a "
+            f"{inspection.blocking_kind}; refusing to follow it."
+        )
+    initial = inspection.physical_path.lstat()
+    mode, content = _read_supported_entry(
+        inspection.physical_path,
+        display_path=path,
+        tracked_mode=tracked_mode,
+    )
+    final = inspection.physical_path.lstat()
+    if not _same_entry_state(initial, final):
+        raise OSError(f"Repository entry {path!r} changed while it was captured.")
+    _require_unchanged_ancestors(path, inspection.ancestor_states)
+    return _CapturedRepositoryEntry(
+        repository_path=repo_path,
+        physical_path=inspection.physical_path,
+        ancestor_states=inspection.ancestor_states,
+        entry_state=final,
+        mode=mode,
+        content=content,
+    )
 
 
 def _gitlink_has_changes(repo_path: Path, path: str) -> bool:
@@ -318,11 +540,28 @@ def _gitlink_has_changes(repo_path: Path, path: str) -> bool:
     return result.returncode == 1
 
 
+def _uses_symlink_placeholders(repo_path: Path) -> bool:
+    result = _run_git(
+        repo_path,
+        ("config", "--type=bool", "--get", "core.symlinks"),
+        accepted_returncodes=(0, 1),
+    )
+    if result.returncode == 1:
+        return os.name == "nt"
+    value = result.stdout.strip()
+    if value == b"false":
+        return True
+    if value == b"true":
+        return False
+    raise GitCommandError("Git returned an invalid core.symlinks boolean value.")
+
+
 def _read_supported_entry(
     physical_path: Path,
     *,
     display_path: str,
     tracked_mode: str | None,
+    symlink_placeholder: bool = False,
 ) -> tuple[str, bytes]:
     initial = physical_path.lstat()
     if stat.S_ISLNK(initial.st_mode):
@@ -375,7 +614,9 @@ def _read_supported_entry(
     finally:
         os.close(descriptor)
 
-    if os.name == "nt":
+    if symlink_placeholder:
+        mode = _SYMLINK_MODE
+    elif os.name == "nt":
         mode = _EXECUTABLE_MODE if tracked_mode == _EXECUTABLE_MODE else _REGULAR_MODE
     else:
         mode = _EXECUTABLE_MODE if initial.st_mode & stat.S_IXUSR else _REGULAR_MODE
@@ -388,9 +629,9 @@ def _untracked_regular_paths(
 ) -> tuple[str, ...]:
     regular: list[str] = []
     for path in paths:
-        mode, _ = _read_supported_entry(
-            repo_path / path,
-            display_path=path,
+        mode, _ = _read_repository_entry(
+            repo_path,
+            path,
             tracked_mode=None,
         )
         if mode in {_REGULAR_MODE, _EXECUTABLE_MODE}:
@@ -398,12 +639,44 @@ def _untracked_regular_paths(
     return tuple(regular)
 
 
-def _require_supported_untracked_entry(repo_path: Path, path: str) -> None:
-    _read_supported_entry(
-        repo_path / path,
-        display_path=path,
+def _require_supported_untracked_entry(
+    repo_path: Path,
+    path: str,
+) -> _CapturedRepositoryEntry:
+    return _capture_repository_entry(
+        repo_path,
+        path,
         tracked_mode=None,
     )
+
+
+def _require_captured_entry_unchanged(
+    path: str,
+    captured: _CapturedRepositoryEntry,
+) -> None:
+    current = _capture_repository_entry(
+        captured.repository_path,
+        path,
+        tracked_mode=None,
+    )
+    same_ancestors = len(captured.ancestor_states) == len(
+        current.ancestor_states
+    ) and all(
+        left_path == right_path and _same_entry_state(left_state, right_state)
+        for (left_path, left_state), (right_path, right_state) in zip(
+            captured.ancestor_states,
+            current.ancestor_states,
+            strict=True,
+        )
+    )
+    if (
+        captured.physical_path != current.physical_path
+        or not same_ancestors
+        or not _same_entry_state(captured.entry_state, current.entry_state)
+        or captured.mode != current.mode
+        or captured.content != current.content
+    ):
+        raise OSError(f"Untracked entry {path!r} changed while Git captured its patch.")
 
 
 def _hash_blob(
@@ -463,6 +736,7 @@ def _reject_content_transformations(
     repo_path: Path,
     paths: Iterable[str],
     *,
+    baseline_sha: str,
     baseline_environment: Mapping[str, str],
 ) -> None:
     for path in _unique(paths):
@@ -473,12 +747,17 @@ def _reject_content_transformations(
             cached=True,
             environment=baseline_environment,
         )
-        for source, values in (("current", current), ("baseline", baseline)):
-            active = [
-                f"{name}={value}"
-                for name, value in values.items()
-                if value not in _INACTIVE_ATTRIBUTE_VALUES
-            ]
+        for source, values, environment, attribute_source in (
+            ("current", current, None, None),
+            ("baseline", baseline, baseline_environment, baseline_sha),
+        ):
+            active = _active_transformations(
+                repo_path,
+                path,
+                values,
+                environment=environment,
+                attribute_source=attribute_source,
+            )
             if active:
                 detail = ", ".join(active)
                 raise GitCommandError(
@@ -495,16 +774,81 @@ def _reject_current_content_transformations(
 ) -> None:
     for path in paths:
         values = _attributes(repo_path, path, cached=False)
-        active = [
-            f"{name}={value}"
-            for name, value in values.items()
-            if value not in _INACTIVE_ATTRIBUTE_VALUES
-        ]
+        active = _active_transformations(
+            repo_path,
+            path,
+            values,
+            environment=None,
+            attribute_source=None,
+        )
         if active:
             raise GitCommandError(
                 f"Cannot capture {path!r} losslessly because its Git attributes "
                 f"enable content transformation ({', '.join(active)})."
             )
+
+
+def _active_transformations(
+    repo_path: Path,
+    path: str,
+    values: Mapping[str, str],
+    *,
+    environment: Mapping[str, str] | None,
+    attribute_source: str | None,
+) -> list[str]:
+    active: list[str] = []
+    for name, value in values.items():
+        is_active = value not in _INACTIVE_ATTRIBUTE_VALUES
+        if name == "filter" and not is_active:
+            is_active = _ambiguous_filter_value_is_active(
+                repo_path,
+                path,
+                value,
+                environment=environment,
+                attribute_source=attribute_source,
+            )
+        if is_active:
+            active.append(f"{name}={value}")
+    return active
+
+
+def _ambiguous_filter_value_is_active(
+    repo_path: Path,
+    path: str,
+    value: str,
+    *,
+    environment: Mapping[str, str] | None,
+    attribute_source: str | None,
+) -> bool:
+    probe_environment = os.environ.copy() if environment is None else dict(environment)
+    if attribute_source is None:
+        probe_environment.pop("GIT_ATTR_SOURCE", None)
+    else:
+        probe_environment["GIT_ATTR_SOURCE"] = attribute_source
+    command = (
+        "git",
+        "-c",
+        f"filter.{value}.process=",
+        "-c",
+        f"filter.{value}.clean=exit 97",
+        "-c",
+        f"filter.{value}.required=true",
+        "hash-object",
+        "--stdin",
+        f"--path={path}",
+    )
+    result = run_binary_command(
+        command,
+        cwd=repo_path,
+        stdin=b"ticket-automation-filter-state-probe\n",
+        env=probe_environment,
+    )
+    if result.returncode == 0:
+        return False
+    expected_failure = f"clean filter '{value}' failed".encode("ascii")
+    if result.returncode == 128 and expected_failure in result.stderr:
+        return True
+    raise _git_binary_error(result)
 
 
 def _attributes(
@@ -567,6 +911,9 @@ def _tracked_patch(
         (
             "diff",
             "--cached",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--binary",
             "--full-index",
             "--no-ext-diff",
@@ -688,4 +1035,5 @@ __all__ = [
     "diff_including_untracked",
     "diff_stats_including_untracked",
     "git_no_index_diff",
+    "physical_tracked_diff",
 ]

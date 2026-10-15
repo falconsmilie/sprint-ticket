@@ -110,12 +110,15 @@ class GitRepository:
             ("diff", "--cached", "--name-only", "-z", "--"),
         )
 
-    def staged_diff(self) -> str:
-        return _git(
+    def staged_diff(self) -> bytes:
+        return _git_bytes(
             self.path,
             (
                 "diff",
                 "--cached",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
@@ -124,7 +127,7 @@ class GitRepository:
                 "HEAD",
                 "--",
             ),
-        ).stdout
+        )
 
     def tracked_diff(self) -> str:
         return _git(
@@ -163,6 +166,9 @@ class GitRepository:
             self.path,
             (
                 "diff",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--binary",
                 "--full-index",
                 "--no-ext-diff",

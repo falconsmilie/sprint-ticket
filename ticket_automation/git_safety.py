@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .git import GitRepository
+from .audit import physical_tracked_diff
+from .git import GitCommandError, GitRepository
 from .workspace_guard import capture_workspace_environment_snapshot
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _GIT_OBJECT_RE = re.compile(r"[0-9a-fA-F]{40,64}")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _WORKSPACE_SNAPSHOT_FORMAT = "ticket_automation.workspace_snapshot"
-_WORKSPACE_SNAPSHOT_SCHEMA_VERSION = 2
+_WORKSPACE_SNAPSHOT_SCHEMA_VERSION = 3
 MAX_UNTRACKED_FILE_BYTES = 64 * 1024 * 1024
 _REGULAR_FILE_MODE = "100644"
 _EXECUTABLE_FILE_MODE = "100755"
@@ -51,6 +52,7 @@ class WorkspaceSnapshot:
     inspection_complete: bool
     inspection_errors: tuple[str, ...] = ()
     untracked_file_modes: tuple[tuple[str, str], ...] = ()
+    has_unstaged_changes: bool | None = None
 
     def __post_init__(self) -> None:
         errors = set(self.inspection_errors)
@@ -112,6 +114,8 @@ class WorkspaceSnapshot:
             errors.add("staged-diff: unavailable or invalid SHA-256 digest")
         if not _is_sha256(self.tracked_diff_sha256):
             errors.add("tracked-worktree: unavailable or invalid SHA-256 digest")
+        if not isinstance(self.has_unstaged_changes, bool):
+            errors.add("unstaged-worktree: Git cleanliness status is unavailable")
         if set(self.untracked_paths) != set(hashes):
             errors.add(
                 "untracked-content: paths and content hashes do not describe "
@@ -139,7 +143,11 @@ class WorkspaceSnapshot:
 
     @property
     def tracked_worktree_clean(self) -> bool:
-        return self.inspection_complete and self.tracked_diff_sha256 == _EMPTY_SHA256
+        return (
+            self.inspection_complete
+            and not self.staged_paths
+            and self.has_unstaged_changes is False
+        )
 
     @property
     def worktree_clean(self) -> bool:
@@ -147,10 +155,7 @@ class WorkspaceSnapshot:
 
     @property
     def unstaged_worktree_clean(self) -> bool:
-        return (
-            self.inspection_complete
-            and self.staged_diff_sha256 == self.tracked_diff_sha256
-        )
+        return self.inspection_complete and self.has_unstaged_changes is False
 
     def canonical_data(self) -> dict[str, Any]:
         return {
@@ -158,6 +163,7 @@ class WorkspaceSnapshot:
             "environment_roots": list(self.environment_roots),
             "format": _WORKSPACE_SNAPSHOT_FORMAT,
             "head_sha": self.head_sha,
+            "has_unstaged_changes": self.has_unstaged_changes,
             "inspection_complete": self.inspection_complete,
             "inspection_errors": list(self.inspection_errors),
             "repository_path": self.repository_path.as_posix(),
@@ -232,15 +238,40 @@ def capture_workspace_snapshot(
 
     staged_diff_sha256: str | None = None
     try:
-        staged_diff_sha256 = _sha256(git_repository.staged_diff().encode("utf-8"))
-    except (OSError, RuntimeError, UnicodeError, ValueError) as error:
+        staged_diff_sha256 = _sha256(git_repository.staged_diff())
+    except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"staged-diff: {error}")
 
-    tracked_diff_sha256: str | None = None
+    has_unstaged_changes: bool | None = None
+    cleanliness_filter_error: GitCommandError | None = None
     try:
-        tracked_diff_sha256 = _sha256(git_repository.tracked_diff().encode("utf-8"))
-    except (OSError, RuntimeError, UnicodeError, ValueError) as error:
-        errors.append(f"tracked-worktree: {error}")
+        has_unstaged_changes = git_repository.has_unstaged_changes()
+    except GitCommandError as error:
+        if "clean filter" in str(error):
+            cleanliness_filter_error = error
+        else:
+            errors.append(f"unstaged-worktree: {error}")
+    except (OSError, RuntimeError, ValueError) as error:
+        errors.append(f"unstaged-worktree: {error}")
+
+    tracked_diff_sha256: str | None = None
+    if head_sha is None:
+        errors.append("tracked-worktree: HEAD is unavailable")
+    else:
+        try:
+            tracked_diff_sha256 = _sha256(
+                physical_tracked_diff(git_repository, head_sha)
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            errors.append(f"tracked-worktree: {error}")
+
+    if cleanliness_filter_error is not None:
+        if tracked_diff_sha256 is None:
+            errors.append(f"unstaged-worktree: {cleanliness_filter_error}")
+        else:
+            has_unstaged_changes = bool(staged_paths) or (
+                tracked_diff_sha256 != _EMPTY_SHA256
+            )
 
     untracked_paths: tuple[str, ...] = ()
     untracked_file_hashes: tuple[tuple[str, str], ...] = ()
@@ -254,9 +285,17 @@ def capture_workspace_snapshot(
         modes: list[tuple[str, str]] = []
         for relative_path in sorted(untracked_paths):
             try:
+                physical_path, ancestor_states = _validated_untracked_path(
+                    repository_path,
+                    relative_path,
+                )
                 git_mode, content_hash = _untracked_entry_identity(
-                    repository_path / relative_path,
+                    physical_path,
                     maximum_bytes=MAX_UNTRACKED_FILE_BYTES,
+                )
+                _require_unchanged_untracked_ancestors(
+                    relative_path,
+                    ancestor_states,
                 )
                 hashes.append((relative_path, content_hash))
                 modes.append((relative_path, git_mode))
@@ -293,6 +332,7 @@ def capture_workspace_snapshot(
         environment_roots=environment_roots,
         inspection_complete=not errors,
         inspection_errors=tuple(errors),
+        has_unstaged_changes=has_unstaged_changes,
     )
 
 
@@ -352,7 +392,10 @@ def compare_workspace_snapshots(
                 "Repository staging area changed.",
             )
         )
-    if expected.tracked_diff_sha256 != current.tracked_diff_sha256:
+    if (
+        expected.tracked_diff_sha256 != current.tracked_diff_sha256
+        or expected.has_unstaged_changes != current.has_unstaged_changes
+    ):
         changes.append(
             _change(
                 "tracked-diff",
@@ -465,15 +508,12 @@ def workspace_safety_changes(
             )
         )
     if require_clean_worktree:
-        if (
-            snapshot.tracked_diff_sha256 is not None
-            and snapshot.tracked_diff_sha256 != _EMPTY_SHA256
-        ):
+        if snapshot.has_unstaged_changes:
             changes.append(
                 _change(
                     "tracked-diff",
-                    _EMPTY_SHA256,
-                    snapshot.tracked_diff_sha256,
+                    "Git-clean worktree",
+                    "Git-reported unstaged changes",
                     "Tracked worktree is not clean.",
                 )
             )
@@ -487,6 +527,56 @@ def workspace_safety_changes(
                 )
             )
     return tuple(changes)
+
+
+def _validated_untracked_path(
+    repository_path: Path,
+    relative_path: str,
+) -> tuple[Path, tuple[tuple[Path, os.stat_result], ...]]:
+    relative = Path(relative_path)
+    if (
+        not relative_path
+        or relative.is_absolute()
+        or bool(relative.drive)
+        or any(part in {os.curdir, os.pardir} for part in relative.parts)
+    ):
+        raise ValueError(f"Git returned unsafe untracked path {relative_path!r}.")
+
+    ancestor_states: list[tuple[Path, os.stat_result]] = []
+    candidate = repository_path
+    for index, component in enumerate(relative.parts[:-1]):
+        candidate /= component
+        ancestor_path = Path(*relative.parts[: index + 1]).as_posix()
+        details = candidate.lstat()
+        if _is_reparse_point(details) or stat.S_ISLNK(details.st_mode):
+            raise ValueError(
+                f"Untracked path {relative_path!r} has linked or reparse-point "
+                f"parent {ancestor_path!r}; refusing to follow it."
+            )
+        if not stat.S_ISDIR(details.st_mode):
+            raise ValueError(
+                f"Untracked path {relative_path!r} has non-directory parent "
+                f"{ancestor_path!r}; refusing to inspect through it."
+            )
+        ancestor_states.append((candidate, details))
+    return repository_path / relative, tuple(ancestor_states)
+
+
+def _require_unchanged_untracked_ancestors(
+    relative_path: str,
+    ancestor_states: tuple[tuple[Path, os.stat_result], ...],
+) -> None:
+    for ancestor, initial in ancestor_states:
+        current = ancestor.lstat()
+        if (
+            _is_reparse_point(current)
+            or not stat.S_ISDIR(current.st_mode)
+            or not _same_entry_state(initial, current)
+        ):
+            raise OSError(
+                f"Parent of untracked path {relative_path!r} changed while it "
+                "was inspected."
+            )
 
 
 def _untracked_entry_identity(
