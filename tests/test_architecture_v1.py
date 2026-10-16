@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ from tests.helpers import (
     make_resume_agent_executor_factory,
     make_run_dependencies,
     remove_directory_link,
+    run_git,
     run_test_stage,
 )
 from ticket_automation.application.agent_execution import (
@@ -234,6 +237,101 @@ def test_lifecycle_writes_only_numbered_attempt_evidence(tmp_path, monkeypatch):
             "writable-attempts",
         )
     )
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_handoff_snapshots_do_not_execute_a_trusted_external_diff(
+    tmp_path: Path,
+) -> None:
+    repository = create_git_repo(tmp_path / "target")
+    repository.joinpath(".gitattributes").write_bytes(b"file.txt diff=f07\n")
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "trusted diff baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    marker = tmp_path / "external-diff-ran"
+    helper = tmp_path / "external-diff.py"
+    helper.write_text(
+        "import pathlib\n"
+        f"pathlib.Path({str(marker)!r}).write_bytes(b'ran')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    command = f'"{Path(sys.executable).as_posix()}" "{helper.as_posix()}"'
+    run_git(repository, "config", "diff.f07.command", command)
+    run_git(repository, "config", "diff.f07.trustExitCode", "true")
+    config = make_config(repository)
+
+    result = run_ticket_lifecycle(
+        config,
+        _ticket(tmp_path),
+        runs_dir=tmp_path / "runs",
+        verification_runner=PassingVerificationRunner(),
+        **make_run_dependencies(config, process_runner=CompletingCodexRunner()),
+        clock=fixed_clock,
+    )
+
+    assert result.run_record.state is WorkflowState.READY_FOR_HUMAN
+    assert not marker.exists()
+    patch = result.run_dir.joinpath("final.patch").read_bytes()
+    expected = repository.joinpath("file.txt").read_bytes()
+    replay = tmp_path / "replay"
+    replay.mkdir()
+    replay_environment = os.environ.copy()
+    replay_environment["GIT_ATTR_NOSYSTEM"] = "1"
+
+    def replay_git(*args: str, patch_input: bytes | None = None) -> bytes:
+        completed = subprocess.run(
+            (GIT, *args),
+            cwd=replay,
+            env=replay_environment,
+            input=patch_input,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        return completed.stdout
+
+    replay_git("init", "-q")
+    replay_git("config", "core.autocrlf", "false")
+    replay_git("config", "core.eol", "lf")
+    empty_attributes = tmp_path / "empty-attributes"
+    empty_attributes.write_bytes(b"")
+    replay_git("config", "core.attributesFile", str(empty_attributes.resolve()))
+    replay_git("fetch", "--no-tags", str(repository), baseline)
+    replay_git("checkout", "--detach", baseline)
+    replay_git("apply", "--check", "--whitespace=nowarn", "-", patch_input=patch)
+    replay_git("apply", "--whitespace=nowarn", "-", patch_input=patch)
+    assert replay.joinpath("file.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_masked_baseline_transformation_prevents_ready_for_human(
+    tmp_path: Path,
+) -> None:
+    repository = create_git_repo(tmp_path / "target")
+    repository.joinpath(".gitattributes").write_bytes(b"file.txt text\n")
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "baseline text transformation")
+    repository.joinpath(".git", "info", "attributes").write_bytes(b"file.txt -text\n")
+    config = make_config(repository)
+
+    result = run_ticket_lifecycle(
+        config,
+        _ticket(tmp_path),
+        runs_dir=tmp_path / "runs",
+        verification_runner=PassingVerificationRunner(),
+        **make_run_dependencies(config, process_runner=CompletingCodexRunner()),
+        clock=fixed_clock,
+    )
+
+    assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
+    assert result.run_record.stop_reason is not None
+    assert result.run_record.stop_reason.category is StopCategory.SAFETY_VIOLATION
+    assert "file.txt" in result.run_record.stop_reason.message
+    assert "baseline Git attributes" in result.run_record.stop_reason.message
+    assert not result.run_dir.joinpath("final.patch").exists()
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required")

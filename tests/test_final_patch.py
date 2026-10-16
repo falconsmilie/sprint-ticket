@@ -60,7 +60,23 @@ def _prepare_replay(
     environment["GIT_ATTR_NOSYSTEM"] = "1"
     global_attributes = repository.parent / f"{repository.name}-global-attributes"
     global_attributes.write_bytes(b"")
-    _git_bytes(repository, "init", "-q", env=environment)
+    object_format = (
+        _git_bytes(
+            source,
+            "rev-parse",
+            "--show-object-format",
+            env=environment,
+        )
+        .decode("ascii")
+        .strip()
+    )
+    _git_bytes(
+        repository,
+        "init",
+        "-q",
+        f"--object-format={object_format}",
+        env=environment,
+    )
     _git_bytes(repository, "config", "core.autocrlf", "false", env=environment)
     _git_bytes(repository, "config", "core.eol", "lf", env=environment)
     _git_bytes(
@@ -101,6 +117,21 @@ def _apply_exact_patch(repository: Path, patch: bytes) -> None:
         "-",
         stdin=patch,
         env=environment,
+    )
+
+
+def _repository_git_state(repository: Path) -> tuple[bytes, str, str, dict[str, bytes]]:
+    object_directory = repository / ".git" / "objects"
+    objects = {
+        path.relative_to(object_directory).as_posix(): path.read_bytes()
+        for path in object_directory.rglob("*")
+        if path.is_file()
+    }
+    return (
+        repository.joinpath(".git", "index").read_bytes(),
+        run_git(repository, "rev-parse", "HEAD"),
+        run_git(repository, "symbolic-ref", "--short", "HEAD"),
+        objects,
     )
 
 
@@ -802,6 +833,511 @@ def test_genuinely_unset_and_unspecified_filters_remain_supported(
     _apply_exact_patch(replay, destination.read_bytes())
     assert replay.joinpath("disabled.txt").read_bytes() == expected_disabled
     assert replay.joinpath("unspecified.txt").read_bytes() == expected_unspecified
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize("source", ("baseline", "current"))
+@pytest.mark.parametrize("value", ("unset", "unspecified"))
+@pytest.mark.parametrize(
+    "attribute",
+    ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf"),
+)
+def test_reserved_literal_transform_values_are_rejected_from_each_source(
+    tmp_path: Path,
+    source: str,
+    value: str,
+    attribute: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "ambiguous.txt"
+    changed.write_bytes(b"baseline\n")
+    run_git(repository, "add", "ambiguous.txt")
+    baseline_rule = (
+        f"ambiguous.txt {attribute}={value}\n"
+        if source == "baseline"
+        else f"ambiguous.txt -{attribute}\n"
+    )
+    current_rule = (
+        f"ambiguous.txt -{attribute}\n"
+        if source == "baseline"
+        else f"ambiguous.txt {attribute}={value}\n"
+    )
+    repository.joinpath(".gitattributes").write_bytes(baseline_rule.encode("ascii"))
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "ambiguous attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".gitattributes").write_bytes(current_rule.encode("ascii"))
+    changed.write_bytes(b"physical change\xff\r\n")
+    destination = tmp_path / "run" / "final.patch"
+
+    with pytest.raises(
+        GitCommandError,
+        match=rf"ambiguous\.txt.*{source}.*{attribute}={value}",
+    ):
+        _capture(repository, baseline, destination)
+
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize("value", ("unset", "unspecified"))
+@pytest.mark.parametrize("attribute", ("working-tree-encoding", "filter"))
+def test_capture_rejects_reserved_transform_from_git_attr_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    attribute: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "ambiguous.txt"
+    changed.write_bytes(b"baseline\n")
+    inactive_rule = f"ambiguous.txt -{attribute}\n"
+    repository.joinpath(".gitattributes").write_bytes(inactive_rule.encode("ascii"))
+    run_git(repository, "add", ".gitattributes", "ambiguous.txt")
+    run_git(repository, "commit", "-m", "inactive attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+
+    repository.joinpath(".gitattributes").write_bytes(
+        f"ambiguous.txt {attribute}={value}\n".encode("ascii")
+    )
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "alternate attribute tree")
+    alternate = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".gitattributes").write_bytes(inactive_rule.encode("ascii"))
+
+    marker = tmp_path / "filter-ran"
+    helper = tmp_path / "filter.py"
+    helper.write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(marker)!r}).write_bytes(b'ran')\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+        encoding="utf-8",
+    )
+    run_git(repository, "config", f"filter.{value}.clean", _git_helper_command(helper))
+    run_git(repository, "config", f"filter.{value}.required", "true")
+    changed.write_bytes(b"physical change\xff\r\n")
+    destination = tmp_path / "run" / "final.patch"
+    environment = os.environ.copy()
+    environment["GIT_ATTR_SOURCE"] = alternate
+    selected = _git_bytes(
+        repository,
+        "check-attr",
+        attribute,
+        "--",
+        "ambiguous.txt",
+        env=environment,
+    )
+    assert selected.endswith(f"{attribute}: {value}\n".encode("ascii"))
+    monkeypatch.setenv("GIT_ATTR_SOURCE", alternate)
+
+    with pytest.raises(
+        GitCommandError,
+        match=rf"ambiguous\.txt.*current.*{attribute}={value}",
+    ):
+        _capture(repository, baseline, destination)
+
+    assert not marker.exists()
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize(
+    ("state", "alternate_assignment", "worktree_assignment"),
+    (
+        ("unset", "-working-tree-encoding", "!working-tree-encoding"),
+        ("unspecified", "!working-tree-encoding", "-working-tree-encoding"),
+    ),
+)
+def test_git_attr_source_preserves_genuine_inactive_transform_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    alternate_assignment: str,
+    worktree_assignment: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "inactive.txt"
+    changed.write_bytes(b"baseline\n")
+    repository.joinpath(".gitattributes").write_bytes(
+        b"inactive.txt -working-tree-encoding\n"
+    )
+    run_git(repository, "add", ".gitattributes", "inactive.txt")
+    run_git(repository, "commit", "-m", "inactive attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+
+    repository.joinpath(".gitattributes").write_bytes(
+        f"inactive.txt {alternate_assignment}\n".encode("ascii")
+    )
+    run_git(repository, "add", ".gitattributes")
+    run_git(
+        repository,
+        "commit",
+        "--allow-empty",
+        "-m",
+        "alternate inactive attribute tree",
+    )
+    alternate = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".gitattributes").write_bytes(
+        f"inactive.txt {worktree_assignment}\n".encode("ascii")
+    )
+    expected = b"physical change\xff\r\nwithout-final"
+    changed.write_bytes(expected)
+    destination = tmp_path / "run" / "final.patch"
+    environment = os.environ.copy()
+    environment["GIT_ATTR_SOURCE"] = alternate
+    selected = _git_bytes(
+        repository,
+        "check-attr",
+        "working-tree-encoding",
+        "--",
+        "inactive.txt",
+        env=environment,
+    )
+    assert selected.endswith(f"working-tree-encoding: {state}\n".encode("ascii"))
+    monkeypatch.setenv("GIT_ATTR_SOURCE", alternate)
+
+    _capture(repository, baseline, destination)
+    monkeypatch.delenv("GIT_ATTR_SOURCE")
+
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    _apply_exact_patch(replay, destination.read_bytes())
+    assert replay.joinpath("inactive.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize("source", ("baseline", "current"))
+@pytest.mark.parametrize("value", ("unset", "unspecified"))
+@pytest.mark.parametrize(
+    "attribute",
+    ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf"),
+)
+def test_quoted_pattern_without_separator_cannot_hide_reserved_literal(
+    tmp_path: Path,
+    source: str,
+    value: str,
+    attribute: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "ambiguous.txt"
+    changed.write_bytes(b"baseline\n")
+    run_git(repository, "add", "ambiguous.txt")
+    literal_rule = f'"ambiguous.txt"{attribute}={value}\n'
+    inactive_rule = f'"ambiguous.txt"-{attribute}\n'
+    baseline_rule = literal_rule if source == "baseline" else inactive_rule
+    current_rule = inactive_rule if source == "baseline" else literal_rule
+    repository.joinpath(".gitattributes").write_bytes(baseline_rule.encode("ascii"))
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "quoted ambiguous attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".gitattributes").write_bytes(current_rule.encode("ascii"))
+
+    marker = tmp_path / "filter-ran"
+    helper = tmp_path / "filter.py"
+    helper.write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(marker)!r}).write_bytes(b'ran')\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+        encoding="utf-8",
+    )
+    run_git(repository, "config", f"filter.{value}.clean", _git_helper_command(helper))
+    run_git(repository, "config", f"filter.{value}.required", "true")
+    changed.write_bytes(b"physical change\xff\r\n")
+    destination = tmp_path / "run" / "final.patch"
+
+    with pytest.raises(
+        GitCommandError,
+        match=rf"ambiguous\.txt.*{source}.*{attribute}={value}",
+    ):
+        _capture(repository, baseline, destination)
+
+    assert not marker.exists()
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize(
+    ("attribute", "state"),
+    tuple(
+        (attribute, state)
+        for attribute in (
+            "text",
+            "eol",
+            "filter",
+            "working-tree-encoding",
+            "ident",
+            "crlf",
+        )
+        for state in ("unset", "unspecified")
+    ),
+)
+def test_quoted_pattern_without_separator_preserves_genuine_inactive_state(
+    tmp_path: Path,
+    attribute: str,
+    state: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "inactive.txt"
+    changed.write_bytes(b"baseline\n")
+    run_git(repository, "add", "inactive.txt")
+    assignment = f"-{attribute}" if state == "unset" else f"!{attribute}"
+    repository.joinpath(".gitattributes").write_bytes(
+        f'"inactive.txt"{assignment}\n'.encode("ascii")
+    )
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "quoted inactive attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    expected = b"physical change\xff\r\nwithout-final"
+    changed.write_bytes(expected)
+    destination = tmp_path / "run" / "final.patch"
+
+    _capture(repository, baseline, destination)
+
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    _apply_exact_patch(replay, destination.read_bytes())
+    assert replay.joinpath("inactive.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize(
+    ("attribute", "state"),
+    tuple(
+        (attribute, state)
+        for attribute in (
+            "text",
+            "eol",
+            "filter",
+            "working-tree-encoding",
+            "ident",
+            "crlf",
+        )
+        for state in ("unset", "unspecified")
+    ),
+)
+def test_genuinely_inactive_transform_attributes_remain_replayable(
+    tmp_path: Path,
+    attribute: str,
+    state: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "inactive.txt"
+    changed.write_bytes(b"baseline\n")
+    run_git(repository, "add", "inactive.txt")
+    assignment = f"-{attribute}" if state == "unset" else f"!{attribute}"
+    repository.joinpath(".gitattributes").write_bytes(
+        f"inactive.txt {assignment}\n".encode("ascii")
+    )
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "inactive attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    expected = b"physical change\xff\r\nwithout-final"
+    changed.write_bytes(expected)
+    destination = tmp_path / "run" / "final.patch"
+
+    _capture(repository, baseline, destination)
+
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    _apply_exact_patch(replay, destination.read_bytes())
+    assert replay.joinpath("inactive.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+@pytest.mark.parametrize("source", ("baseline", "current"))
+@pytest.mark.parametrize("value", ("unset", "unspecified"))
+def test_git_pattern_selected_reserved_values_are_rejected(
+    tmp_path: Path,
+    source: str,
+    value: str,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "1.txt"
+    changed.write_bytes(b"baseline\n")
+    run_git(repository, "add", "1.txt")
+    literal_rule = f"[[:digit:]].txt working-tree-encoding={value}\n"
+    inactive_rule = "[[:digit:]].txt -working-tree-encoding\n"
+    baseline_rule = literal_rule if source == "baseline" else inactive_rule
+    current_rule = inactive_rule if source == "baseline" else literal_rule
+    repository.joinpath(".gitattributes").write_bytes(baseline_rule.encode("ascii"))
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "pattern attribute baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".gitattributes").write_bytes(current_rule.encode("ascii"))
+    changed.write_bytes(b"physical change\xff\r\n")
+    destination = tmp_path / "run" / "final.patch"
+
+    with pytest.raises(
+        GitCommandError,
+        match=rf"1\.txt.*{source}.*working-tree-encoding={value}",
+    ):
+        _capture(repository, baseline, destination)
+
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_git_attribute_precedence_and_unrelated_patterns_remain_replayable(
+    tmp_path: Path,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    repository.joinpath("nested").mkdir()
+    repository.joinpath(".gitattributes").write_bytes(
+        b"[attr]unused working-tree-encoding=unset\n"
+        b'"quoted\\040name.txt" eol=unset\n'
+        b"escaped\\?.txt filter=unset\n"
+        b"unrelated/** crlf=unspecified\n"
+        b"*.txt text=unset ident=unspecified\n"
+        b"later.txt -text !ident\n"
+    )
+    repository.joinpath("nested", ".gitattributes").write_bytes(
+        b"target.txt -text -ident\n"
+    )
+    baseline_files = {
+        "later.txt": b"later baseline\n",
+        "nested/target.txt": b"nested baseline\n",
+    }
+    for name, content in baseline_files.items():
+        repository.joinpath(*name.split("/")).write_bytes(content)
+    run_git(repository, "add", ".gitattributes", "nested", "later.txt")
+    run_git(repository, "commit", "-m", "inactive precedence baseline")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+
+    expected = {
+        "later.txt": b"later physical\xff\r\nwithout-final",
+        "nested/target.txt": b"nested physical\xfe\nwithout-final",
+    }
+    for name, content in expected.items():
+        repository.joinpath(*name.split("/")).write_bytes(content)
+    destination = tmp_path / "run" / "final.patch"
+
+    _capture(repository, baseline, destination)
+
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    _apply_exact_patch(replay, destination.read_bytes())
+    for name, content in expected.items():
+        assert replay.joinpath(*name.split("/")).read_bytes() == content
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_sha1_capture_and_replay_ignore_conflicting_default_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    assert run_git(repository, "rev-parse", "--show-object-format") == "sha1"
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    expected = b"sha1 physical change\xff\r\nwithout-final"
+    repository.joinpath("file.txt").write_bytes(expected)
+    before_git = _repository_git_state(repository)
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
+    before_workspace = WorkspaceSnapshot.capture(GitRepository(repository))
+    destination = tmp_path / "run" / "final.patch"
+
+    _capture(repository, baseline, destination)
+
+    assert WorkspaceSnapshot.capture(GitRepository(repository)) == before_workspace
+    assert _repository_git_state(repository) == before_git
+    assert repository.joinpath("file.txt").read_bytes() == expected
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    assert run_git(replay, "rev-parse", "--show-object-format") == "sha1"
+    _apply_exact_patch(replay, destination.read_bytes())
+    assert replay.joinpath("file.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_sha256_repository_capture_and_replay_use_matching_object_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert GIT is not None
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    init = subprocess.run(
+        (GIT, "init", "--object-format=sha256"),
+        cwd=repository,
+        check=False,
+        capture_output=True,
+    )
+    if init.returncode != 0:
+        pytest.skip(
+            "installed Git does not support SHA-256 repositories: "
+            + init.stderr.decode("utf-8", errors="replace").strip()
+        )
+    run_git(repository, "config", "user.email", "ticket-automation@example.test")
+    run_git(repository, "config", "user.name", "Ticket Automation")
+    run_git(repository, "config", "core.autocrlf", "false")
+    repository.joinpath("file.txt").write_bytes(b"sha256 baseline\n")
+    run_git(repository, "add", "file.txt")
+    run_git(repository, "commit", "-m", "sha256 baseline")
+    assert run_git(repository, "rev-parse", "--show-object-format") == "sha256"
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    expected = b"sha256 physical change\xfe\nwithout-final"
+    repository.joinpath("file.txt").write_bytes(expected)
+    before_git = _repository_git_state(repository)
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha1")
+    before_workspace = WorkspaceSnapshot.capture(GitRepository(repository))
+    destination = tmp_path / "run" / "final.patch"
+
+    _capture(repository, baseline, destination)
+
+    assert WorkspaceSnapshot.capture(GitRepository(repository)) == before_workspace
+    assert _repository_git_state(repository) == before_git
+    assert repository.joinpath("file.txt").read_bytes() == expected
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    assert run_git(replay, "rev-parse", "--show-object-format") == "sha256"
+    _apply_exact_patch(replay, destination.read_bytes())
+    assert replay.joinpath("file.txt").read_bytes() == expected
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_source_info_attributes_cannot_mask_a_baseline_transformation(
+    tmp_path: Path,
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    changed = repository / "masked.txt"
+    changed.write_bytes(b"baseline\r\n")
+    run_git(repository, "add", "masked.txt")
+    repository.joinpath(".gitattributes").write_bytes(b"masked.txt text\n")
+    run_git(repository, "add", ".gitattributes")
+    run_git(repository, "commit", "-m", "baseline transformation")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath(".git", "info", "attributes").write_bytes(b"masked.txt -text\n")
+    assert run_git(
+        repository,
+        "check-attr",
+        "--cached",
+        "text",
+        "--",
+        "masked.txt",
+    ).endswith("text: unset")
+    changed.write_bytes(b"physical change\xff\r\n")
+    destination = tmp_path / "run" / "final.patch"
+
+    with pytest.raises(
+        GitCommandError,
+        match=r"masked\.txt.*baseline.*text=set",
+    ):
+        _capture(repository, baseline, destination)
+
+    assert not destination.exists()
+    replay = tmp_path / "replay"
+    _prepare_replay(replay, repository, baseline)
+    environment = os.environ.copy()
+    environment["GIT_ATTR_NOSYSTEM"] = "1"
+    replay_value = _git_bytes(
+        replay,
+        "check-attr",
+        "--cached",
+        "text",
+        "--",
+        "masked.txt",
+        env=environment,
+    )
+    assert replay_value.endswith(b"text: set\n")
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required")

@@ -53,7 +53,21 @@ attribute (`text`, `eol`, `filter`, `working-tree-encoding`, `ident`, or legacy
 effective attributes. This is intentional: replaying through such an attribute
 could transform the patch preimage or result. External diff and textconv
 drivers are display mechanisms and are always disabled; they cannot replace
-authoritative content.
+authoritative content. Baseline attributes are evaluated with an isolated
+temporary Git directory and index: committed baseline `.gitattributes` files
+remain active, while source-only `.git/info/attributes` and system/user
+attribute files cannot mask them. Git renders both a genuinely inactive
+attribute and a literal value such as `working-tree-encoding=unset` with the
+same reserved word; capture inspects the applicable attribute sources and
+replaces reserved-looking literal assignments with unique markers only in an
+isolated probe copy, then asks Git to evaluate the result. Git therefore owns
+pattern matching, per-attribute line and source precedence, macro expansion,
+and index fallback. If `GIT_ATTR_SOURCE` selects an alternate current tree,
+capture inspects that same tree rather than mixing it with worktree sources. A
+marker that becomes effective proves the original value was a literal
+assignment; genuine unset/unspecified states remain supported.
+The probe reads attributes only and never invokes a content filter or other
+configured helper.
 
 When `core.symlinks=false`, Git checks a tracked mode-`120000` entry out as a
 regular placeholder containing the link target. Capture recognizes that Git
@@ -73,10 +87,14 @@ the environment inherited by every Git command below (using the syntax for the
 host shell). This disables the system-wide attributes file. The configured
 empty `core.attributesFile` separately disables user-level attributes; baseline
 repository attributes remain in force. Replace the placeholders with absolute
-paths appropriate to the host.
+paths appropriate to the host. First obtain and record the source repository's
+object format. Passing that value explicitly to `git init` prevents ambient
+`GIT_DEFAULT_HASH` or `init.defaultObjectFormat` settings from creating an
+incompatible replay repository.
 
 ```text
-git init <replay-directory>
+git -C <source-repository> rev-parse --show-object-format
+git init --object-format=<recorded-source-object-format> <replay-directory>
 cd <replay-directory>
 git config core.autocrlf false
 git config core.eol lf
@@ -109,6 +127,9 @@ filter itself prevents Git from reporting that status, baseline inspection
 accepts only an empty stage and raw physical equality to `HEAD`; any raw or
 staged difference remains dirty, and final-patch capture still rejects the
 unsupported active transformation.
+All Git diff commands used for preflight and handoff cleanliness or workspace
+identity explicitly disable external diff and textconv helpers, including
+trusted drivers, so inspection itself cannot execute those helpers.
 
 ## Human reporting
 

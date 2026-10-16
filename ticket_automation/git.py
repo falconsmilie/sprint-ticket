@@ -77,7 +77,11 @@ class GitRepository:
         )
 
     def has_unstaged_changes(self) -> bool:
-        result = _git(self.path, ("diff", "--quiet", "--"), check=False)
+        result = _git(
+            self.path,
+            ("diff", "--quiet", "--no-ext-diff", "--no-textconv", "--"),
+            check=False,
+        )
         if result.returncode == 0:
             return False
         if result.returncode == 1:
@@ -85,7 +89,17 @@ class GitRepository:
         raise _command_error(result)
 
     def unstaged_files(self) -> tuple[str, ...]:
-        return _git_path_list(self.path, ("diff", "--name-only", "-z", "--"))
+        return _git_path_list(
+            self.path,
+            (
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ),
+        )
 
     def untracked_files(self) -> tuple[str, ...]:
         return _git_path_list(
@@ -97,7 +111,18 @@ class GitRepository:
         return _git(self.path, ("status", "--short")).stdout
 
     def has_staged_files(self) -> bool:
-        result = _git(self.path, ("diff", "--cached", "--quiet", "--"), check=False)
+        result = _git(
+            self.path,
+            (
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ),
+            check=False,
+        )
         if result.returncode == 0:
             return False
         if result.returncode == 1:
@@ -107,7 +132,15 @@ class GitRepository:
     def staged_files(self) -> tuple[str, ...]:
         return _git_path_list(
             self.path,
-            ("diff", "--cached", "--name-only", "-z", "--"),
+            (
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ),
         )
 
     def staged_diff(self) -> bytes:

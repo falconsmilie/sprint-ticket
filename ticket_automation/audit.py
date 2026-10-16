@@ -30,6 +30,11 @@ _TRANSFORM_ATTRIBUTES = (
     "crlf",
 )
 _INACTIVE_ATTRIBUTE_VALUES = frozenset({"unspecified", "unset"})
+_ATTRIBUTE_FIELD_SEPARATOR = re.compile(rb"([\t ]+)")
+_REPOSITORY_ATTRIBUTE_SOURCE = "repository"
+_INFO_ATTRIBUTE_SOURCE = "info"
+_GLOBAL_ATTRIBUTE_SOURCE = "global"
+_SYSTEM_ATTRIBUTE_SOURCE = "system"
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,13 @@ class _CapturedRepositoryEntry:
     entry_state: os.stat_result
     mode: str
     content: bytes
+
+
+@dataclass(frozen=True)
+class _AttributeSource:
+    content: bytes
+    source: str
+    path: str | None = None
 
 
 def diff_including_untracked(
@@ -242,11 +254,58 @@ def _temporary_git_environment(repo_path: Path, scratch: Path) -> dict[str, str]
     if not common_dir_text.endswith("\n"):
         raise GitCommandError("Git common-directory output was not line terminated.")
     common_dir = Path(common_dir_text[:-1].removesuffix("\r"))
-    object_directory = scratch / "objects"
-    object_directory.mkdir()
+    object_format_result = _run_git(repo_path, ("rev-parse", "--show-object-format"))
+    try:
+        object_format = object_format_result.stdout.decode("ascii").strip()
+    except UnicodeDecodeError as error:
+        raise GitCommandError("Git returned a non-ASCII object format.") from error
+    if object_format not in {"sha1", "sha256"}:
+        raise GitCommandError(
+            f"Git returned unsupported object format {object_format!r}."
+        )
+
+    xdg_config = scratch / "xdg-config"
+    xdg_config.mkdir()
+    template_directory = scratch / "templates"
+    template_directory.mkdir()
     environment = os.environ.copy()
+    for name in (
+        "GIT_ATTR_SOURCE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DEFAULT_HASH",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_WORK_TREE",
+    ):
+        environment.pop(name, None)
+    for name in tuple(environment):
+        if name == "GIT_CONFIG_COUNT" or name.startswith(
+            ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        ):
+            environment.pop(name)
+    environment["GIT_ATTR_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_TEMPLATE_DIR"] = str(template_directory)
+    environment["XDG_CONFIG_HOME"] = str(xdg_config)
+
+    metadata_directory = scratch / "git"
+    init_args = [
+        "init",
+        "--bare",
+        "--quiet",
+        f"--object-format={object_format}",
+    ]
+    init_args.append(str(metadata_directory))
+    _run_git(repo_path, init_args, environment=environment)
+
+    object_directory = metadata_directory / "objects"
+    environment["GIT_DIR"] = str(metadata_directory)
     environment["GIT_INDEX_FILE"] = str(scratch / "index")
     environment["GIT_OBJECT_DIRECTORY"] = str(object_directory)
+    environment["GIT_WORK_TREE"] = str(repo_path.resolve(strict=False))
     alternates = [str(common_dir / "objects")]
     inherited_alternates = environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
     if inherited_alternates:
@@ -255,10 +314,16 @@ def _temporary_git_environment(repo_path: Path, scratch: Path) -> dict[str, str]
     return environment
 
 
-def _baseline_entries(repo_path: Path, baseline_sha: str) -> dict[str, _IndexEntry]:
+def _baseline_entries(
+    repo_path: Path,
+    baseline_sha: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, _IndexEntry]:
     result = _run_git(
         repo_path,
         ("ls-tree", "-r", "-z", "--full-tree", baseline_sha, "--"),
+        environment=environment,
     )
     entries: dict[str, _IndexEntry] = {}
     for item in _nul_items(result.stdout, description="baseline tree"):
@@ -278,8 +343,16 @@ def _baseline_entries(repo_path: Path, baseline_sha: str) -> dict[str, _IndexEnt
     return entries
 
 
-def _tracked_entries(repo_path: Path) -> dict[str, _IndexEntry]:
-    result = _run_git(repo_path, ("ls-files", "--stage", "-v", "-z", "--"))
+def _tracked_entries(
+    repo_path: Path,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, _IndexEntry]:
+    result = _run_git(
+        repo_path,
+        ("ls-files", "--stage", "-v", "-z", "--"),
+        environment=environment,
+    )
     entries: dict[str, _IndexEntry] = {}
     for item in _nul_items(result.stdout, description="tracked index"):
         if len(item) < 3 or item[1:2] != b" ":
@@ -739,8 +812,14 @@ def _reject_content_transformations(
     baseline_sha: str,
     baseline_environment: Mapping[str, str],
 ) -> None:
+    current_environment = os.environ.copy()
     for path in _unique(paths):
-        current = _attributes(repo_path, path, cached=False)
+        current = _attributes(
+            repo_path,
+            path,
+            cached=False,
+            environment=current_environment,
+        )
         baseline = _attributes(
             repo_path,
             path,
@@ -748,7 +827,7 @@ def _reject_content_transformations(
             environment=baseline_environment,
         )
         for source, values, environment, attribute_source in (
-            ("current", current, None, None),
+            ("current", current, current_environment, None),
             ("baseline", baseline, baseline_environment, baseline_sha),
         ):
             active = _active_transformations(
@@ -772,13 +851,19 @@ def _reject_current_content_transformations(
     repo_path: Path,
     paths: Iterable[str],
 ) -> None:
+    current_environment = os.environ.copy()
     for path in paths:
-        values = _attributes(repo_path, path, cached=False)
+        values = _attributes(
+            repo_path,
+            path,
+            cached=False,
+            environment=current_environment,
+        )
         active = _active_transformations(
             repo_path,
             path,
             values,
-            environment=None,
+            environment=current_environment,
             attribute_source=None,
         )
         if active:
@@ -796,59 +881,390 @@ def _active_transformations(
     environment: Mapping[str, str] | None,
     attribute_source: str | None,
 ) -> list[str]:
-    active: list[str] = []
-    for name, value in values.items():
-        is_active = value not in _INACTIVE_ATTRIBUTE_VALUES
-        if name == "filter" and not is_active:
-            is_active = _ambiguous_filter_value_is_active(
-                repo_path,
-                path,
-                value,
-                environment=environment,
-                attribute_source=attribute_source,
-            )
-        if is_active:
-            active.append(f"{name}={value}")
-    return active
+    ambiguous = {
+        name: value
+        for name, value in values.items()
+        if value in _INACTIVE_ATTRIBUTE_VALUES
+    }
+    literal_values = _ambiguous_attribute_values_are_active(
+        repo_path,
+        path,
+        ambiguous,
+        environment=environment,
+        attribute_source=attribute_source,
+    )
+    return [
+        f"{name}={value}"
+        for name, value in values.items()
+        if value not in _INACTIVE_ATTRIBUTE_VALUES or name in literal_values
+    ]
 
 
-def _ambiguous_filter_value_is_active(
+def _ambiguous_attribute_values_are_active(
     repo_path: Path,
     path: str,
-    value: str,
+    values: Mapping[str, str],
     *,
     environment: Mapping[str, str] | None,
     attribute_source: str | None,
-) -> bool:
-    probe_environment = os.environ.copy() if environment is None else dict(environment)
+) -> frozenset[str]:
+    if any(value not in _INACTIVE_ATTRIBUTE_VALUES for value in values.values()):
+        raise ValueError("Only reserved-looking attribute values are ambiguous.")
+    if not values:
+        return frozenset()
     if attribute_source is None:
-        probe_environment.pop("GIT_ATTR_SOURCE", None)
+        if environment is None:
+            raise ValueError("Current attribute inspection requires its environment.")
+        sources = _current_attribute_sources(
+            repo_path,
+            path,
+            environment=environment,
+        )
     else:
-        probe_environment["GIT_ATTR_SOURCE"] = attribute_source
-    command = (
-        "git",
-        "-c",
-        f"filter.{value}.process=",
-        "-c",
-        f"filter.{value}.clean=exit 97",
-        "-c",
-        f"filter.{value}.required=true",
-        "hash-object",
-        "--stdin",
-        f"--path={path}",
+        if environment is None:
+            raise ValueError("Baseline attribute inspection requires its environment.")
+        sources = _baseline_attribute_sources(
+            repo_path,
+            path,
+            attribute_source,
+            environment=environment,
+        )
+    markers = _attribute_probe_markers(values, sources)
+    replacements = {
+        f"{name}={value}".encode("ascii"): f"{name}={markers[name]}".encode("ascii")
+        for name, value in values.items()
+    }
+    transformed_sources: list[_AttributeSource] = []
+    any_replaced = False
+    for source in sources:
+        transformed, replaced = _replace_attribute_assignments(
+            source.content,
+            replacements,
+        )
+        any_replaced = any_replaced or replaced
+        transformed_sources.append(
+            _AttributeSource(
+                content=transformed,
+                source=source.source,
+                path=source.path,
+            )
+        )
+    if not any_replaced:
+        return frozenset()
+
+    probed = _git_evaluated_attributes(
+        repo_path,
+        path,
+        transformed_sources,
     )
-    result = run_binary_command(
-        command,
-        cwd=repo_path,
-        stdin=b"ticket-automation-filter-state-probe\n",
-        env=probe_environment,
+    return frozenset(name for name, marker in markers.items() if probed[name] == marker)
+
+
+def _attribute_probe_markers(
+    values: Mapping[str, str],
+    sources: Sequence[_AttributeSource],
+) -> dict[str, str]:
+    combined = b"\0".join(source.content for source in sources)
+    markers: dict[str, str] = {}
+    for offset, name in enumerate(values):
+        suffix = offset
+        while True:
+            marker = f"ticket-automation-attribute-probe-{suffix}"
+            if (
+                marker.encode("ascii") not in combined
+                and marker not in markers.values()
+            ):
+                markers[name] = marker
+                break
+            suffix += len(values)
+    return markers
+
+
+def _replace_attribute_assignments(
+    content: bytes,
+    replacements: Mapping[bytes, bytes],
+) -> tuple[bytes, bool]:
+    output: list[bytes] = []
+    replaced = False
+    for line in content.splitlines(keepends=True):
+        body = line.rstrip(b"\r\n")
+        ending = line[len(body) :]
+        fields_offset = _attribute_fields_offset(body)
+        if fields_offset is None:
+            output.append(line)
+            continue
+        parts = _ATTRIBUTE_FIELD_SEPARATOR.split(body[fields_offset:])
+        for offset, part in enumerate(parts):
+            replacement = replacements.get(part)
+            if replacement is not None:
+                parts[offset] = replacement
+                replaced = True
+        output.append(body[:fields_offset] + b"".join(parts) + ending)
+    return b"".join(output), replaced
+
+
+def _attribute_fields_offset(line: bytes) -> int | None:
+    offset = 0
+    while offset < len(line) and line[offset] in b" \t":
+        offset += 1
+    if offset == len(line) or line[offset : offset + 1] == b"#":
+        return None
+
+    if line[offset : offset + 1] == b'"':
+        offset += 1
+        while offset < len(line):
+            if line[offset : offset + 1] == b"\\":
+                offset += 2
+                continue
+            if line[offset : offset + 1] == b'"':
+                offset += 1
+                break
+            offset += 1
+        else:
+            return None
+        if offset == len(line):
+            return None
+        return offset
+    else:
+        while offset < len(line) and line[offset] not in b" \t":
+            offset += 1
+
+    if offset == len(line) or line[offset] not in b" \t":
+        return None
+    return offset
+
+
+def _git_evaluated_attributes(
+    repo_path: Path,
+    path: str,
+    sources: Sequence[_AttributeSource],
+) -> dict[str, str]:
+    with tempfile.TemporaryDirectory(
+        prefix="ticket-automation-attribute-probe-"
+    ) as root:
+        scratch = Path(root)
+        environment = _temporary_git_environment(repo_path, scratch)
+        worktree = scratch / "worktree"
+        worktree.mkdir()
+        environment["GIT_WORK_TREE"] = str(worktree)
+
+        for source in sources:
+            if source.source != _REPOSITORY_ATTRIBUTE_SOURCE:
+                continue
+            if source.path is None:
+                raise GitCommandError("Repository attribute source has no path.")
+            destination = worktree / Path(source.path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.content)
+
+        info_sources = [
+            source.content
+            for source in sources
+            if source.source == _INFO_ATTRIBUTE_SOURCE
+        ]
+        if info_sources:
+            info_path = Path(environment["GIT_DIR"]) / "info" / "attributes"
+            info_path.parent.mkdir(parents=True, exist_ok=True)
+            info_path.write_bytes(_join_attribute_source_content(info_sources))
+
+        external_sources = [
+            source.content
+            for source_type in (_SYSTEM_ATTRIBUTE_SOURCE, _GLOBAL_ATTRIBUTE_SOURCE)
+            for source in sources
+            if source.source == source_type
+        ]
+        if external_sources:
+            external_path = scratch / "external-attributes"
+            external_path.write_bytes(_join_attribute_source_content(external_sources))
+            _run_git(
+                repo_path,
+                ("config", "core.attributesFile", str(external_path)),
+                environment=environment,
+            )
+
+        return _attributes(
+            repo_path,
+            path,
+            cached=False,
+            environment=environment,
+        )
+
+
+def _join_attribute_source_content(contents: Sequence[bytes]) -> bytes:
+    result = b""
+    for content in contents:
+        if result and not result.endswith((b"\n", b"\r")):
+            result += b"\n"
+        result += content
+    return result
+
+
+def _baseline_attribute_sources(
+    repo_path: Path,
+    path: str,
+    baseline_sha: str,
+    *,
+    environment: Mapping[str, str],
+) -> tuple[_AttributeSource, ...]:
+    baseline = _baseline_entries(
+        repo_path,
+        baseline_sha,
+        environment=environment,
     )
-    if result.returncode == 0:
-        return False
-    expected_failure = f"clean filter '{value}' failed".encode("ascii")
-    if result.returncode == 128 and expected_failure in result.stderr:
-        return True
-    raise _git_binary_error(result)
+    sources: list[_AttributeSource] = []
+    for attribute_path in _repository_attribute_paths(path):
+        entry = baseline.get(attribute_path)
+        if entry is None:
+            continue
+        if entry.mode not in {_REGULAR_MODE, _EXECUTABLE_MODE}:
+            raise GitCommandError(
+                f"Cannot safely inspect baseline attribute source {attribute_path!r}."
+            )
+        result = _run_git(
+            repo_path,
+            ("cat-file", "blob", entry.object_id),
+            environment=environment,
+        )
+        sources.append(
+            _AttributeSource(
+                content=result.stdout,
+                source=_REPOSITORY_ATTRIBUTE_SOURCE,
+                path=attribute_path,
+            )
+        )
+    return tuple(sources)
+
+
+def _current_attribute_sources(
+    repo_path: Path,
+    path: str,
+    *,
+    environment: Mapping[str, str],
+) -> tuple[_AttributeSource, ...]:
+    sources: list[_AttributeSource] = []
+    alternate_tree = environment.get("GIT_ATTR_SOURCE")
+    if alternate_tree:
+        sources.extend(
+            _baseline_attribute_sources(
+                repo_path,
+                path,
+                alternate_tree,
+                environment=environment,
+            )
+        )
+    else:
+        index = _tracked_entries(repo_path, environment=environment)
+        for relative_path in _repository_attribute_paths(path):
+            candidate = repo_path / Path(relative_path)
+            source = _read_optional_attribute_source(candidate)
+            if source is None:
+                entry = index.get(relative_path)
+                if entry is not None:
+                    if entry.mode not in {_REGULAR_MODE, _EXECUTABLE_MODE}:
+                        raise GitCommandError(
+                            "Cannot safely inspect current attribute source "
+                            f"{relative_path!r}."
+                        )
+                    source = _run_git(
+                        repo_path,
+                        ("cat-file", "blob", entry.object_id),
+                        environment=environment,
+                    ).stdout
+            if source is not None:
+                sources.append(
+                    _AttributeSource(
+                        content=source,
+                        source=_REPOSITORY_ATTRIBUTE_SOURCE,
+                        path=relative_path,
+                    )
+                )
+
+    for source_type, candidate in _external_attribute_paths(
+        repo_path,
+        environment=environment,
+    ):
+        source = _read_optional_attribute_source(candidate)
+        if source is not None:
+            sources.append(
+                _AttributeSource(
+                    content=source,
+                    source=source_type,
+                )
+            )
+    return tuple(sources)
+
+
+def _repository_attribute_paths(path: str) -> tuple[str, ...]:
+    relative = Path(path)
+    parents = tuple(reversed(relative.parents))
+    return tuple(
+        (parent / ".gitattributes").as_posix()
+        for parent in parents
+        if parent != Path(os.pardir)
+    )
+
+
+def _external_attribute_paths(
+    repo_path: Path,
+    *,
+    environment: Mapping[str, str],
+) -> tuple[tuple[str, Path], ...]:
+    paths: list[tuple[str, Path]] = []
+    info_result = _run_git(
+        repo_path,
+        ("rev-parse", "--path-format=absolute", "--git-path", "info/attributes"),
+        environment=environment,
+    )
+    paths.append(
+        (
+            _INFO_ATTRIBUTE_SOURCE,
+            _single_git_path(info_result.stdout, "info attributes"),
+        )
+    )
+    for variable, source_type in (
+        ("GIT_ATTR_GLOBAL", _GLOBAL_ATTRIBUTE_SOURCE),
+        ("GIT_ATTR_SYSTEM", _SYSTEM_ATTRIBUTE_SOURCE),
+    ):
+        if variable == "GIT_ATTR_SYSTEM" and environment.get("GIT_ATTR_NOSYSTEM"):
+            continue
+        result = _run_git(
+            repo_path,
+            ("var", variable),
+            environment=environment,
+            accepted_returncodes=(0, 1),
+        )
+        if result.returncode == 0:
+            paths.append((source_type, _single_git_path(result.stdout, variable)))
+    return tuple(paths)
+
+
+def _single_git_path(output: bytes, description: str) -> Path:
+    if b"\0" in output or not output.endswith(b"\n"):
+        raise GitCommandError(f"Git returned malformed {description} path output.")
+    encoded = output[:-1]
+    if encoded.endswith(b"\r"):
+        encoded = encoded[:-1]
+    if not encoded or b"\n" in encoded or b"\r" in encoded:
+        raise GitCommandError(f"Git returned malformed {description} path output.")
+    return Path(os.fsdecode(encoded))
+
+
+def _read_optional_attribute_source(path: Path) -> bytes | None:
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return None
+    if _is_reparse_point(details) or not stat.S_ISREG(details.st_mode):
+        raise GitCommandError(
+            f"Cannot safely inspect Git attribute source {str(path)!r}; "
+            "expected a non-linked regular file."
+        )
+    _, content = _read_supported_entry(
+        path,
+        display_path=str(path),
+        tracked_mode=_REGULAR_MODE,
+    )
+    return content
 
 
 def _attributes(
