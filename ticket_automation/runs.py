@@ -467,6 +467,8 @@ def _validate_new_run_policy(
         mismatches.append("protected branches")
     if resolved_policy.verification_commands != config.verification.commands:
         mismatches.append("verification commands")
+    if resolved_policy.verification_output != config.verification.output:
+        mismatches.append("verification output policy")
     if resolved_policy.max_correction_rounds != config.runner.max_correction_rounds:
         mismatches.append("correction limit")
     if resolved_policy.assignments != config.agents.assignments:

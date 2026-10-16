@@ -48,13 +48,23 @@ class OwnedProcessResult:
     process_started: bool
     cleanup: ProcessCleanupEvidence
     infrastructure_error: str | None = None
+    output_stopped: bool = False
 
 
 class _OutputCollector:
-    def __init__(self, stream: BinaryIO, *, name: str) -> None:
+    def __init__(
+        self,
+        stream: BinaryIO,
+        *,
+        name: str,
+        sink: Callable[[bytes], bool] | None = None,
+        stop_requested: threading.Event | None = None,
+    ) -> None:
         self.stream = stream
         self.chunks: list[bytes] = []
-        self.error: OSError | None = None
+        self.error: Exception | None = None
+        self.sink = sink
+        self.stop_requested = stop_requested
         self.lock = threading.Lock()
         self.cancel_requested = threading.Event()
         self.cancelled = False
@@ -92,11 +102,17 @@ class _OutputCollector:
                     return
                 if not chunk:
                     return
-                with self.lock:
-                    self.chunks.append(chunk)
-        except OSError as error:
+                if self.sink is None:
+                    with self.lock:
+                        self.chunks.append(chunk)
+                else:
+                    if not self.sink(chunk) and self.stop_requested is not None:
+                        self.stop_requested.set()
+        except (OSError, RuntimeError, ValueError) as error:
             if not self.cancel_requested.is_set():
                 self.error = error
+                if self.stop_requested is not None:
+                    self.stop_requested.set()
 
     def cancel(self) -> bool:
         if not self.thread.is_alive():
@@ -290,6 +306,8 @@ def run_owned_process(
     cleanup_seconds: float = PROCESS_CLEANUP_SECONDS,
     monotonic: Callable[[], float] = time.monotonic,
     popen: Callable[..., subprocess.Popen[bytes]] | None = None,
+    stdout_sink: Callable[[bytes], bool] | None = None,
+    stderr_sink: Callable[[bytes], bool] | None = None,
 ) -> OwnedProcessResult:
     """Run one command while owning descendants until confirmed cleanup."""
 
@@ -306,6 +324,7 @@ def run_owned_process(
     process = launcher(argv, **popen_options)
     containment: ProcessContainment | None = None
     collectors: tuple[_OutputCollector, _OutputCollector] | None = None
+    output_stop_requested = threading.Event()
     try:
         try:
             containment = contain_process(process)
@@ -332,14 +351,26 @@ def run_owned_process(
         assert process.stdout is not None
         assert process.stderr is not None
         collectors = (
-            _OutputCollector(process.stdout, name="stdout"),
-            _OutputCollector(process.stderr, name="stderr"),
+            _OutputCollector(
+                process.stdout,
+                name="stdout",
+                sink=stdout_sink,
+                stop_requested=output_stop_requested,
+            ),
+            _OutputCollector(
+                process.stderr,
+                name="stderr",
+                sink=stderr_sink,
+                stop_requested=output_stop_requested,
+            ),
         )
         for collector in collectors:
             collector.start()
         deadline = None if timeout_seconds is None else started + timeout_seconds
         timed_out = False
         while process.poll() is None:
+            if output_stop_requested.is_set():
+                break
             if deadline is not None and monotonic() >= deadline:
                 timed_out = True
                 break
@@ -352,8 +383,12 @@ def run_owned_process(
             containment,
             collectors,
             deadline=monotonic() + cleanup_seconds,
-            terminate_tree=timed_out,
+            terminate_tree=timed_out or output_stop_requested.is_set(),
             monotonic=monotonic,
+        )
+        collector_error = next(
+            (collector.error for collector in collectors if collector.error is not None),
+            None,
         )
         return OwnedProcessResult(
             returncode=process.returncode,
@@ -362,6 +397,12 @@ def run_owned_process(
             timed_out=timed_out,
             process_started=True,
             cleanup=cleanup,
+            infrastructure_error=(
+                None
+                if collector_error is None
+                else f"output capture failed: {collector_error}"
+            ),
+            output_stopped=output_stop_requested.is_set(),
         )
     except BaseException as error:
         if containment is not None:

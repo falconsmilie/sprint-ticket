@@ -28,10 +28,11 @@ from .config import (
     ProjectSettings,
     RunnerSettings,
     VerificationCommand,
+    VerificationOutputSettings,
     VerificationSettings,
 )
 
-RESOLVED_RUN_POLICY_SCHEMA_VERSION = 3
+RESOLVED_RUN_POLICY_SCHEMA_VERSION = 4
 _APPLICATION_VERSION = distribution_version("ticket-automation")
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -173,6 +174,7 @@ class ResolvedRunPolicy:
     target_repository_path: str
     protected_branches: tuple[str, ...]
     verification_commands: tuple[VerificationCommand, ...]
+    verification_output: VerificationOutputSettings
     max_correction_rounds: int
     task_policies: tuple[ResolvedTaskPolicy, ...]
     provider_policies: tuple[ResolvedProviderPolicy, ...]
@@ -217,6 +219,10 @@ class ResolvedRunPolicy:
             field="target_repository.protected_branches",
         )
         _validate_verification_commands(self.verification_commands)
+        if not isinstance(self.verification_output, VerificationOutputSettings):
+            raise ResolvedRunPolicyError(
+                "resolved_policy verification.output has the wrong type."
+            )
         if (
             not isinstance(self.max_correction_rounds, int)
             or isinstance(self.max_correction_rounds, bool)
@@ -275,6 +281,12 @@ class ResolvedRunPolicy:
                     for c in self.verification_commands
                 ],
                 "max_correction_rounds": self.max_correction_rounds,
+                "output": {
+                    "max_bytes_per_command": self.verification_output.max_bytes_per_command,
+                    "max_bytes_per_round": self.verification_output.max_bytes_per_round,
+                    "excerpt_bytes_per_stream": self.verification_output.excerpt_bytes_per_stream,
+                    "review_summary_max_bytes": self.verification_output.review_summary_max_bytes,
+                },
             },
             "tasks": {
                 task.task_kind.value: task.to_dict() for task in self.task_policies
@@ -333,7 +345,7 @@ class ResolvedRunPolicy:
         )
         _require_exact_keys(
             verification,
-            {"commands", "max_correction_rounds"},
+            {"commands", "max_correction_rounds", "output"},
             context="resolved_policy verification",
         )
         _require_exact_keys(
@@ -379,6 +391,7 @@ class ResolvedRunPolicy:
             target_repository_path=target_path,
             protected_branches=_require_string_tuple(target, "protected_branches"),
             verification_commands=_parse_verification_commands(verification),
+            verification_output=_parse_verification_output(verification),
             max_correction_rounds=_require_positive_int(
                 verification, "max_correction_rounds"
             ),
@@ -534,6 +547,7 @@ def resolve_run_policy(
         target_repository_path=str(Path(target_repository_path).resolve()),
         protected_branches=config.project.protected_branches,
         verification_commands=config.verification.commands,
+        verification_output=config.verification.output,
         max_correction_rounds=config.runner.max_correction_rounds,
         task_policies=tasks,
         provider_policies=tuple(providers),
@@ -564,7 +578,10 @@ def config_from_resolved_run_policy(resolved: ResolvedRunPolicy) -> AppConfig:
                 for task in resolved.task_policies
             },
         ),
-        verification=VerificationSettings(commands=resolved.verification_commands),
+        verification=VerificationSettings(
+            commands=resolved.verification_commands,
+            output=resolved.verification_output,
+        ),
         source_files=(),
         configuration_directory=_PROJECT_ROOT,
     )
@@ -1029,6 +1046,29 @@ def _parse_verification_commands(
             )
         )
     return tuple(parsed)
+
+
+def _parse_verification_output(
+    verification: dict[str, Any],
+) -> VerificationOutputSettings:
+    output = _require_table(verification, "output")
+    fields = {
+        "max_bytes_per_command",
+        "max_bytes_per_round",
+        "excerpt_bytes_per_stream",
+        "review_summary_max_bytes",
+    }
+    _require_exact_keys(
+        output,
+        fields,
+        context="resolved_policy verification.output",
+    )
+    try:
+        return VerificationOutputSettings(
+            **{name: _require_positive_int(output, name) for name in fields}
+        )
+    except ValueError as error:
+        raise ResolvedRunPolicyError(str(error)) from error
 
 
 def _provider_id(value: str) -> ProviderId:

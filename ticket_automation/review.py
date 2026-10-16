@@ -664,7 +664,6 @@ def _read_verification_results(
     *,
     run_ownership: RunOwnership | None = None,
 ) -> str:
-    del run_record
     attempt = latest_attempt(
         run_path,
         phases=(AttemptPhase.VERIFYING,),
@@ -683,6 +682,9 @@ def _read_verification_results(
             run_path,
             attempt,
             expected_statuses=frozenset({VerificationStatus.PASS}),
+            max_bytes=(
+                run_record.resolved_policy.verification_output.review_summary_max_bytes
+            ),
             run_ownership=run_ownership,
         )
     except ValueError as error:

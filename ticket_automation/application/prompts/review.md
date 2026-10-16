@@ -97,13 +97,7 @@ Baseline SHA: {{BASELINE_SHA}}
 Starting branch: {{STARTING_BRANCH}}
 Current branch: {{CURRENT_BRANCH}}
 
-## Deterministic Verification Results
-
-These runner-owned deterministic verification results already passed before this review was requested.
-
-```json
 {{VERIFICATION_RESULTS}}
-```
 
 ## Implementation Summary
 

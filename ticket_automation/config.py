@@ -18,6 +18,10 @@ from .application.agent_execution import (
 
 DEFAULT_MAX_CORRECTION_ROUNDS = 1
 DEFAULT_AGENT_TIMEOUT_SECONDS = 60 * 60
+DEFAULT_MAX_BYTES_PER_COMMAND = 64 * 1024 * 1024
+DEFAULT_MAX_BYTES_PER_ROUND = 256 * 1024 * 1024
+DEFAULT_EXCERPT_BYTES_PER_STREAM = 8192
+DEFAULT_REVIEW_SUMMARY_MAX_BYTES = 65536
 SECRET_FIELD_MARKERS = ("secret", "password", "token", "api_key", "apikey")
 _TOP_LEVEL_SECTIONS = frozenset({"project", "runner", "agents", "verification"})
 
@@ -48,6 +52,33 @@ class VerificationCommand:
 @dataclass(frozen=True)
 class VerificationSettings:
     commands: tuple[VerificationCommand, ...]
+    output: VerificationOutputSettings = field(
+        default_factory=lambda: VerificationOutputSettings()
+    )
+
+
+@dataclass(frozen=True)
+class VerificationOutputSettings:
+    max_bytes_per_command: int = DEFAULT_MAX_BYTES_PER_COMMAND
+    max_bytes_per_round: int = DEFAULT_MAX_BYTES_PER_ROUND
+    excerpt_bytes_per_stream: int = DEFAULT_EXCERPT_BYTES_PER_STREAM
+    review_summary_max_bytes: int = DEFAULT_REVIEW_SUMMARY_MAX_BYTES
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_bytes_per_command",
+            "max_bytes_per_round",
+            "excerpt_bytes_per_stream",
+            "review_summary_max_bytes",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ConfigError(f"verification.output.{name} must be a positive integer.")
+        if self.max_bytes_per_round < self.max_bytes_per_command:
+            raise ConfigError(
+                "verification.output.max_bytes_per_round must be at least "
+                "verification.output.max_bytes_per_command."
+            )
 
 
 def _default_agent_timeouts() -> Mapping[AgentTaskKind, int]:
@@ -193,7 +224,8 @@ def parse_config(
         ),
         agents=_parse_agent_settings(agents),
         verification=VerificationSettings(
-            commands=_parse_verification_commands(verification)
+            commands=_parse_verification_commands(verification),
+            output=_parse_verification_output(verification),
         ),
         source_files=source_files,
         configuration_directory=configuration_directory,
@@ -262,6 +294,12 @@ def format_config_summary(
             "",
             "Verification commands",
             verification,
+            "",
+            "Verification output (bytes)",
+            f"  max per command: {config.verification.output.max_bytes_per_command}",
+            f"  max per round: {config.verification.output.max_bytes_per_round}",
+            f"  excerpt per stream: {config.verification.output.excerpt_bytes_per_stream}",
+            f"  review summary: {config.verification.output.review_summary_max_bytes}",
         ]
     )
 
@@ -275,7 +313,17 @@ def _read_toml_file(path: Path) -> dict[str, Any]:
 
 
 def _application_defaults() -> dict[str, Any]:
-    return {"runner": {"max_correction_rounds": DEFAULT_MAX_CORRECTION_ROUNDS}}
+    return {
+        "runner": {"max_correction_rounds": DEFAULT_MAX_CORRECTION_ROUNDS},
+        "verification": {
+            "output": {
+                "max_bytes_per_command": DEFAULT_MAX_BYTES_PER_COMMAND,
+                "max_bytes_per_round": DEFAULT_MAX_BYTES_PER_ROUND,
+                "excerpt_bytes_per_stream": DEFAULT_EXCERPT_BYTES_PER_STREAM,
+                "review_summary_max_bytes": DEFAULT_REVIEW_SUMMARY_MAX_BYTES,
+            }
+        },
+    }
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -458,6 +506,35 @@ def _parse_verification_commands(
             )
         )
     return tuple(parsed)
+
+
+def _parse_verification_output(
+    verification: dict[str, Any],
+) -> VerificationOutputSettings:
+    raw = verification.get("output", {})
+    if not isinstance(raw, dict):
+        raise ConfigError("verification.output must be a configuration table.")
+    defaults = VerificationOutputSettings()
+    names = {
+        "max_bytes_per_command",
+        "max_bytes_per_round",
+        "excerpt_bytes_per_stream",
+        "review_summary_max_bytes",
+    }
+    unknown = sorted(set(raw) - names)
+    if unknown:
+        raise ConfigError(
+            "Unknown verification.output field(s): " + ", ".join(unknown) + "."
+        )
+    values = {
+        name: (
+            getattr(defaults, name)
+            if name not in raw
+            else _require_positive_int(raw, name, f"verification.output.{name}")
+        )
+        for name in names
+    }
+    return VerificationOutputSettings(**values)
 
 
 def _freeze_mapping(
