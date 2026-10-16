@@ -685,6 +685,7 @@ def _read_verification_results(
             max_bytes=(
                 run_record.resolved_policy.verification_output.review_summary_max_bytes
             ),
+            expected_output_policy=run_record.resolved_policy.verification_output,
             run_ownership=run_ownership,
         )
     except ValueError as error:

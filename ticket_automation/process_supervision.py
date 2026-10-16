@@ -387,7 +387,11 @@ def run_owned_process(
             monotonic=monotonic,
         )
         collector_error = next(
-            (collector.error for collector in collectors if collector.error is not None),
+            (
+                collector.error
+                for collector in collectors
+                if collector.error is not None
+            ),
             None,
         )
         return OwnedProcessResult(

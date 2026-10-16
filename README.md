@@ -33,6 +33,12 @@ executable = "codex"
 model = "gpt-5.5"
 reasoning_effort = "xhigh"
 
+[verification.output]
+max_bytes_per_command = 67108864
+max_bytes_per_round = 268435456
+excerpt_bytes_per_stream = 8192
+review_summary_max_bytes = 65536
+
 [[verification.commands]]
 name = "tests"
 argv = ["C:/Projects/my-target/.venv/Scripts/python.exe", "-m", "pytest"]
@@ -51,6 +57,13 @@ Agent deadlines are provider-neutral work budgets. Each key under
 120 minutes for implementation/correction and 90 minutes for review. These are
 separate from `verification.commands[*].timeout_seconds`, which bounds an
 individual deterministic command. Both policies are shown by `preflight`.
+
+Verification output is streamed into owned per-command stdout/stderr artifacts.
+The four finite output limits are expressed in bytes, shown by `preflight`, and
+snapshotted for resume. Exceeding a raw-output limit stops the command tree and
+the remaining gates, retains only the allowed prefix, and requires human review.
+Review prompts receive validated bounded head/tail excerpts and gate metadata,
+not complete logs. See [bounded verification output](docs/verification-output.md).
 
 SprintTicket does not install or own pytest, ruff, pyright, or any other
 target-project verification tool. Its own development tools are in the `dev`
@@ -212,6 +225,8 @@ runs/<run-id>/
       result.json
     003-verification/
       attempt.json
+      command-001.stdout.log
+      command-001.stderr.log
       result.json
   final.patch
   report.md
@@ -296,5 +311,6 @@ creation, so an existing file link is replaced or rejected rather than followed.
 
 ## Persistence contract
 
-Runs use resolved-policy schema 3 and run-record schema 5. Records with other
+Runs use resolved-policy schema 4 and run-record schema 5. Verification results
+use schema 2. Records with other
 schema versions are unsupported and remain untouched on disk.

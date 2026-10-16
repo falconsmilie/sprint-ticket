@@ -1,5 +1,16 @@
 # Release notes
 
+## Bounded verification output and review evidence
+
+Verification stdout and stderr now stream concurrently into ordinal-named,
+attempt-owned raw artifacts under finite per-command and per-round byte limits.
+Verification-result schema 2 stores validated artifact references, byte counts,
+digests, capture state, and bounded head/tail excerpts instead of complete inline
+logs. Resolved-policy schema 4 snapshots the four `[verification.output]` values,
+including the byte budget for the complete verification section supplied to review.
+Output-limit, capture, and cleanup failures stop later gates and agent invocations and
+finish at `HUMAN_REQUIRED`.
+
 ## Lossless final patch evidence
 
 `final.patch` is now captured and atomically published as raw Git patch bytes.

@@ -15,10 +15,15 @@ from .attempts import (
     attempt_result_path,
     latest_attempt,
 )
-from .config import DEFAULT_REVIEW_SUMMARY_MAX_BYTES, VerificationCommand
+from .config import (
+    DEFAULT_REVIEW_SUMMARY_MAX_BYTES,
+    VerificationCommand,
+    VerificationOutputSettings,
+)
 from .models import AttemptPhase, AttemptStatus, VerificationStatus
 from .persistence import CodecError, read_json_object
 from .run_ownership import RunOwnership
+from .verification_capture import OutputLimitReason, render_verification_excerpt
 
 if TYPE_CHECKING:
     from .runs import BaselineRecord, RunRecord
@@ -30,6 +35,10 @@ VERIFICATION_ROUND_FORMAT = "ticket_automation.verification_round"
 
 class _VerificationArtifactError(ValueError):
     pass
+
+
+class VerificationPresentationBudgetError(_VerificationArtifactError):
+    """Essential verification metadata cannot fit the configured review budget."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +89,7 @@ def read_verification_result_text(
     *,
     expected_statuses: frozenset[VerificationStatus],
     max_bytes: int = DEFAULT_REVIEW_SUMMARY_MAX_BYTES,
+    expected_output_policy: VerificationOutputSettings | None = None,
     run_ownership: RunOwnership | None = None,
 ) -> str:
     """Render a validated, byte-bounded summary without loading raw logs."""
@@ -96,6 +106,7 @@ def read_verification_result_text(
         record,
         data,
         run_ownership=run_ownership,
+        expected_output_policy=expected_output_policy,
     )
     if _verification_status(data["status"], source="result") not in expected_statuses:
         raise _VerificationArtifactError(
@@ -191,6 +202,7 @@ def read_verification_source_fingerprint(
             record,
             data,
             run_ownership=run_ownership,
+            expected_output_policy=run_record.resolved_policy.verification_output,
         )
         fingerprint = record.after_workspace_fingerprint
         if not isinstance(fingerprint, str):
@@ -267,6 +279,7 @@ def baseline_verification_evidence_problem(
             record,
             data,
             run_ownership=run_ownership,
+            expected_output_policy=run_record.resolved_policy.verification_output,
         )
     except (_VerificationArtifactError, AttemptError) as error:
         return f"Clean baseline verification evidence is invalid: {error}"
@@ -408,7 +421,10 @@ def _validate_authoritative_command_evidence(
         raise _VerificationArtifactError(
             "Verification command evidence has invalid duration_seconds."
         )
-    if data.get("process_started") is not True or data.get("cleanup_confirmed") is not True:
+    if (
+        data.get("process_started") is not True
+        or data.get("cleanup_confirmed") is not True
+    ):
         raise _VerificationArtifactError(
             "Verification command process start or cleanup is not authoritative."
         )
@@ -550,12 +566,14 @@ def _render_review_summary(data: dict[str, Any], *, max_bytes: int) -> str:
                 if not excerpt:
                     continue
                 encoded_size = len(excerpt.encode("utf-8"))
-                stream["excerpt"] = _truncate_utf8(excerpt, encoded_size // 2)
+                stream["excerpt"] = _truncate_summary_excerpt(
+                    excerpt, encoded_size // 2
+                )
                 stream["excerpt_truncated"] = True
                 changed = True
         rendered = render()
         if not changed:
-            raise _VerificationArtifactError(
+            raise VerificationPresentationBudgetError(
                 "verification.output.review_summary_max_bytes is too small for "
                 "essential metadata for every verification gate; increase the budget."
             )
@@ -572,12 +590,49 @@ def _truncate_utf8(value: str, max_bytes: int) -> str:
     return ""
 
 
+_REVIEW_EXCERPT_REDUCTION_MARKER = (
+    "\n... <review excerpt reduced to fit section budget> ...\n"
+)
+
+
+def _truncate_summary_excerpt(value: str, max_bytes: int) -> str:
+    if len(value.encode("utf-8")) <= max_bytes:
+        return value
+    marker = _truncate_utf8(_REVIEW_EXCERPT_REDUCTION_MARKER, max_bytes)
+    available = max(0, max_bytes - len(marker.encode("utf-8")))
+    head_budget = available // 4
+    tail_budget = available - head_budget
+    return (
+        _truncate_utf8(value, head_budget)
+        + marker
+        + _truncate_utf8_tail(value, tail_budget)
+    )
+
+
+def _truncate_utf8_tail(value: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    selected = encoded[-max_bytes:]
+    while selected:
+        try:
+            return selected.decode("utf-8")
+        except UnicodeDecodeError as error:
+            selected = (
+                selected[error.end :] if error.start == 0 else selected[: error.start]
+            )
+    return ""
+
+
 def _validate_result_artifacts(
     run_path: Path,
     record: AttemptRecord,
     data: dict[str, Any],
     *,
     run_ownership: RunOwnership | None,
+    expected_output_policy: VerificationOutputSettings | None = None,
 ) -> None:
     layout = attempt_artifact_layout(
         run_path,
@@ -586,13 +641,36 @@ def _validate_result_artifacts(
     )
     commands = data.get("commands")
     if not isinstance(commands, list):
-        raise _VerificationArtifactError("Verification result commands must be an array.")
+        raise _VerificationArtifactError(
+            "Verification result commands must be an array."
+        )
+    round_retained = 0
+    round_limit: int | None = None
     for ordinal, command in enumerate(commands, start=1):
         if not isinstance(command, dict):
             raise _VerificationArtifactError(
                 "Verification command evidence must be an object."
             )
         _validate_command_capture_shape(command)
+        limits = command["output_limits"]
+        assert isinstance(limits, dict)
+        if expected_output_policy is not None:
+            expected_limits = {
+                "max_bytes_per_command": expected_output_policy.max_bytes_per_command,
+                "max_bytes_per_round": expected_output_policy.max_bytes_per_round,
+                "excerpt_bytes_per_stream": expected_output_policy.excerpt_bytes_per_stream,
+            }
+            if limits != expected_limits:
+                raise _VerificationArtifactError(
+                    "Verification output limits do not match the immutable run policy."
+                )
+        if round_limit is None:
+            round_limit = limits["max_bytes_per_round"]
+        elif round_limit != limits["max_bytes_per_round"]:
+            raise _VerificationArtifactError(
+                "Verification commands disagree about the round output limit."
+            )
+        command_retained = 0
         for stream_name in ("stdout", "stderr"):
             stream = command.get(stream_name)
             if stream is None:
@@ -605,6 +683,8 @@ def _validate_result_artifacts(
             expected_name = f"command-{ordinal:03d}.{stream_name}.log"
             artifact = stream["artifact"]
             assert isinstance(artifact, dict)
+            command_retained += artifact["retained_bytes"]
+            round_retained += artifact["retained_bytes"]
             if artifact.get("path") != expected_name:
                 raise _VerificationArtifactError(
                     "Verification log reference does not match its command ordinal."
@@ -615,7 +695,14 @@ def _validate_result_artifacts(
                 raise _VerificationArtifactError(
                     f"Verification log reference is unsafe: {error}"
                 ) from error
-            reader = lambda source, expected=artifact: _validate_log_file(source, expected)
+            reader = lambda source, expected=artifact, stream=stream, limits=limits: (
+                _validate_log_file(
+                    source,
+                    expected,
+                    stream=stream,
+                    excerpt_max_bytes=limits["excerpt_bytes_per_stream"],
+                )
+            )
             try:
                 if run_ownership is None:
                     reader(path)
@@ -627,9 +714,44 @@ def _validate_result_artifacts(
                 raise _VerificationArtifactError(
                     f"Verification log artifact is invalid: {error}"
                 ) from error
+        if command_retained > limits["max_bytes_per_command"]:
+            raise _VerificationArtifactError(
+                "Verification command artifacts exceed the configured output limit."
+            )
+        if round_retained > limits["max_bytes_per_round"]:
+            raise _VerificationArtifactError(
+                "Verification round artifacts exceed the configured output limit."
+            )
 
 
 def _validate_command_capture_shape(command: dict[str, Any]) -> None:
+    _verification_status(command.get("status"), source="command")
+    for field in ("name", "cwd", "started_at", "ended_at"):
+        if not isinstance(command.get(field), str) or not command[field]:
+            raise _VerificationArtifactError(
+                f"Verification command has invalid {field}."
+            )
+    argv = command.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(value, str) and value for value in argv)
+    ):
+        raise _VerificationArtifactError("Verification command has invalid argv.")
+    duration = command.get("duration_seconds")
+    if (
+        not isinstance(duration, int | float)
+        or isinstance(duration, bool)
+        or duration < 0
+    ):
+        raise _VerificationArtifactError(
+            "Verification command has invalid duration_seconds."
+        )
+    exit_code = command.get("exit_code")
+    if exit_code is not None and (
+        not isinstance(exit_code, int) or isinstance(exit_code, bool)
+    ):
+        raise _VerificationArtifactError("Verification command has invalid exit_code.")
     if not isinstance(command.get("process_started"), bool):
         raise _VerificationArtifactError(
             "Verification command has invalid process-start evidence."
@@ -640,8 +762,15 @@ def _validate_command_capture_shape(command: dict[str, Any]) -> None:
             "Verification command has invalid cleanup evidence."
         )
     limits = command.get("output_limits")
-    if not isinstance(limits, dict):
-        raise _VerificationArtifactError("Verification command has invalid output limits.")
+    limit_fields = {
+        "max_bytes_per_command",
+        "max_bytes_per_round",
+        "excerpt_bytes_per_stream",
+    }
+    if not isinstance(limits, dict) or set(limits) != limit_fields:
+        raise _VerificationArtifactError(
+            "Verification command has invalid output limits."
+        )
     for name in (
         "max_bytes_per_command",
         "max_bytes_per_round",
@@ -653,7 +782,37 @@ def _validate_command_capture_shape(command: dict[str, Any]) -> None:
                 "Verification command has invalid output limits."
             )
     if limits["max_bytes_per_round"] < limits["max_bytes_per_command"]:
-        raise _VerificationArtifactError("Verification command has invalid output limits.")
+        raise _VerificationArtifactError(
+            "Verification command has invalid output limits."
+        )
+    limit_reason = command.get("limit_reason")
+    if limit_reason is not None:
+        try:
+            OutputLimitReason(limit_reason)
+        except (TypeError, ValueError) as error:
+            raise _VerificationArtifactError(
+                "Verification command has an invalid output limit reason."
+            ) from error
+    error_kind = command.get("error_kind")
+    error_message = command.get("error_message")
+    if error_kind is not None and (not isinstance(error_kind, str) or not error_kind):
+        raise _VerificationArtifactError(
+            "Verification command has invalid infrastructure error evidence."
+        )
+    if error_message is not None and (
+        not isinstance(error_message, str) or not error_message
+    ):
+        raise _VerificationArtifactError(
+            "Verification command has invalid infrastructure error evidence."
+        )
+    if (error_kind is None) != (error_message is None):
+        raise _VerificationArtifactError(
+            "Verification command has inconsistent infrastructure error evidence."
+        )
+    if limit_reason is not None and error_kind != limit_reason:
+        raise _VerificationArtifactError(
+            "Verification command output limit evidence is inconsistent."
+        )
     for stream_name in ("stdout", "stderr"):
         stream = command.get(stream_name)
         if stream is None:
@@ -663,13 +822,18 @@ def _validate_command_capture_shape(command: dict[str, Any]) -> None:
                 "Verification stream evidence must be an object."
             )
         artifact = stream.get("artifact")
-        if not isinstance(artifact, dict):
+        if not isinstance(artifact, dict) or set(artifact) != {
+            "path",
+            "retained_bytes",
+            "sha256",
+        }:
             raise _VerificationArtifactError(
                 "Verification stream artifact reference is invalid."
             )
         retained = artifact.get("retained_bytes")
         observed = stream.get("observed_bytes")
         digest = artifact.get("sha256")
+        path = artifact.get("path")
         if (
             not isinstance(retained, int)
             or isinstance(retained, bool)
@@ -679,6 +843,9 @@ def _validate_command_capture_shape(command: dict[str, Any]) -> None:
             or observed < retained
             or not isinstance(digest, str)
             or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or not isinstance(path, str)
+            or not path
         ):
             raise _VerificationArtifactError(
                 "Verification stream byte or digest metadata is invalid."
@@ -706,9 +873,26 @@ def _validate_command_capture_shape(command: dict[str, Any]) -> None:
             raise _VerificationArtifactError(
                 "Verification stream excerpt exceeds its configured byte budget."
             )
+        if stream.get("excerpt_max_bytes") != limits["excerpt_bytes_per_stream"]:
+            raise _VerificationArtifactError(
+                "Verification stream excerpt limit is inconsistent."
+            )
+        capture_failure = stream.get("capture_failure")
+        if capture_failure is not None and (
+            not isinstance(capture_failure, str) or not capture_failure
+        ):
+            raise _VerificationArtifactError(
+                "Verification stream capture failure is invalid."
+            )
 
 
-def _validate_log_file(path: Path, expected: dict[str, Any]) -> None:
+def _validate_log_file(
+    path: Path,
+    expected: dict[str, Any],
+    *,
+    stream: dict[str, Any],
+    excerpt_max_bytes: int,
+) -> None:
     try:
         details = path.lstat()
     except FileNotFoundError as error:
@@ -722,6 +906,9 @@ def _validate_log_file(path: Path, expected: dict[str, Any]) -> None:
     expected_bytes = expected["retained_bytes"]
     digest = hashlib.sha256()
     seen = 0
+    head_limit = max(1, excerpt_max_bytes // 4)
+    head = bytearray()
+    tail = bytearray()
     with path.open("rb") as source:
         while seen <= expected_bytes:
             chunk = source.read(min(64 * 1024, expected_bytes + 1 - seen))
@@ -729,6 +916,11 @@ def _validate_log_file(path: Path, expected: dict[str, Any]) -> None:
                 break
             seen += len(chunk)
             digest.update(chunk)
+            if len(head) < head_limit:
+                head.extend(chunk[: head_limit - len(head)])
+            tail.extend(chunk)
+            if len(tail) > excerpt_max_bytes:
+                del tail[: len(tail) - excerpt_max_bytes]
     if seen != expected_bytes or details.st_size != expected_bytes:
         raise _VerificationArtifactError(
             f"Verification log artifact length is inconsistent: {path.name}."
@@ -736,6 +928,19 @@ def _validate_log_file(path: Path, expected: dict[str, Any]) -> None:
     if digest.hexdigest() != expected["sha256"]:
         raise _VerificationArtifactError(
             f"Verification log artifact digest is inconsistent: {path.name}."
+        )
+    excerpt, truncated = render_verification_excerpt(
+        head=bytes(head),
+        tail=bytes(tail),
+        retained_bytes=seen,
+        max_bytes=excerpt_max_bytes,
+    )
+    if (
+        stream.get("excerpt") != excerpt
+        or stream.get("excerpt_truncated") is not truncated
+    ):
+        raise _VerificationArtifactError(
+            f"Verification log excerpt is inconsistent: {path.name}."
         )
 
 
@@ -758,6 +963,7 @@ __all__ = [
     "VERIFICATION_ROUND_FORMAT",
     "VERIFICATION_SCHEMA_VERSION",
     "VerificationEvidence",
+    "VerificationPresentationBudgetError",
     "baseline_verification_evidence_problem",
     "read_verification_evidence",
     "read_verification_result_text",

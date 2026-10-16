@@ -73,7 +73,9 @@ class VerificationOutputSettings:
         ):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise ConfigError(f"verification.output.{name} must be a positive integer.")
+                raise ConfigError(
+                    f"verification.output.{name} must be a positive integer."
+                )
         if self.max_bytes_per_round < self.max_bytes_per_command:
             raise ConfigError(
                 "verification.output.max_bytes_per_round must be at least "

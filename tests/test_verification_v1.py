@@ -132,12 +132,21 @@ def uncertain_process_supervisor(monkeypatch):
         refuse_process_cleanup,
     )
 
-    def supervisor(argv, *, cwd, timeout_seconds):
+    def supervisor(
+        argv,
+        *,
+        cwd,
+        timeout_seconds,
+        stdout_sink=None,
+        stderr_sink=None,
+    ):
         result = process_supervision_module.run_owned_process(
             argv,
             cwd=cwd,
             timeout_seconds=timeout_seconds,
             cleanup_seconds=0.25,
+            stdout_sink=stdout_sink,
+            stderr_sink=stderr_sink,
         )
         supervision_results.append(result)
         return result

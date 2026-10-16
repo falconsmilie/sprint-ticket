@@ -26,6 +26,7 @@ from ticket_automation.config import (
     ProjectSettings,
     RunnerSettings,
     VerificationCommand,
+    VerificationOutputSettings,
     VerificationSettings,
 )
 from ticket_automation.presentation.reporting import FilesystemTerminalReportPublisher
@@ -393,6 +394,7 @@ def make_config(
     codex_reasoning_effort: str = DEFAULT_CODEX_REASONING_EFFORT,
     max_correction_rounds: int = 1,
     verification_commands: tuple[VerificationCommand, ...] | None = None,
+    verification_output: VerificationOutputSettings | None = None,
 ) -> AppConfig:
     if codex_executable is None:
         codex_executable = str(
@@ -429,6 +431,7 @@ def make_config(
                     timeout_seconds=1800,
                 ),
             ),
+            output=verification_output or VerificationOutputSettings(),
         ),
         source_files=(),
         configuration_directory=repo.parent,

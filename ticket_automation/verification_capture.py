@@ -155,7 +155,7 @@ class _StreamSink:
         raw_complete: bool,
         capture_failure: str | None,
     ) -> VerificationStreamCapture:
-        excerpt, excerpt_truncated = _render_excerpt(
+        excerpt, excerpt_truncated = render_verification_excerpt(
             head=bytes(self._head),
             tail=bytes(self._tail),
             retained_bytes=self.retained_bytes,
@@ -285,7 +285,7 @@ class VerificationCaptureSession:
 _EXCERPT_MARKER = b"\n... <middle omitted; inspect owned raw artifact> ...\n"
 
 
-def _render_excerpt(
+def render_verification_excerpt(
     *,
     head: bytes,
     tail: bytes,
@@ -337,4 +337,5 @@ __all__ = [
     "VerificationCaptureSession",
     "VerificationRoundOutputBudget",
     "VerificationStreamCapture",
+    "render_verification_excerpt",
 ]

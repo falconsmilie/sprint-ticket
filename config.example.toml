@@ -25,6 +25,13 @@ executable = "codex"
 model = "gpt-5.5"
 reasoning_effort = "xhigh"
 
+# Optional finite byte limits. Omit this table to use these defaults.
+[verification.output]
+max_bytes_per_command = 67108864
+max_bytes_per_round = 268435456
+excerpt_bytes_per_stream = 8192
+review_summary_max_bytes = 65536
+
 [[verification.commands]]
 name = "tests"
 argv = [

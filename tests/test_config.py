@@ -9,6 +9,10 @@ from tests.helpers import copy_example_config
 from ticket_automation.application.agent_execution import AgentTaskKind, ProviderId
 from ticket_automation.composition import prepare_production_agents
 from ticket_automation.config import (
+    DEFAULT_EXCERPT_BYTES_PER_STREAM,
+    DEFAULT_MAX_BYTES_PER_COMMAND,
+    DEFAULT_MAX_BYTES_PER_ROUND,
+    DEFAULT_REVIEW_SUMMARY_MAX_BYTES,
     ConfigError,
     format_config_summary,
     load_config,
@@ -46,6 +50,45 @@ def test_application_and_provider_defaults_work_without_example_file(tmp_path):
     assert provider["reasoning_effort"] == DEFAULT_CODEX_REASONING_EFFORT
     assert config.source_files == (local_config,)
     assert config.agents.timeouts == {kind: 3600 for kind in AgentTaskKind}
+    assert (
+        config.verification.output.max_bytes_per_command
+        == DEFAULT_MAX_BYTES_PER_COMMAND
+    )
+    assert config.verification.output.max_bytes_per_round == DEFAULT_MAX_BYTES_PER_ROUND
+    assert (
+        config.verification.output.excerpt_bytes_per_stream
+        == DEFAULT_EXCERPT_BYTES_PER_STREAM
+    )
+    assert (
+        config.verification.output.review_summary_max_bytes
+        == DEFAULT_REVIEW_SUMMARY_MAX_BYTES
+    )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "1024", 1.5, None])
+def test_verification_output_limits_require_positive_integers(value, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
+    raw["verification"]["output"] = {"max_bytes_per_command": value}  # type: ignore[index]
+
+    with pytest.raises(ConfigError, match="verification.output.max_bytes_per_command"):
+        parse_config(raw, configuration_directory=Path.cwd())
+
+
+def test_verification_output_rejects_unknown_names_and_small_round_limit(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
+    raw["verification"]["output"] = {"unlimited": True}  # type: ignore[index]
+    with pytest.raises(
+        ConfigError, match="Unknown verification.output field.*unlimited"
+    ):
+        parse_config(raw, configuration_directory=Path.cwd())
+
+    raw = base_raw_config(tmp_path / "repository")
+    raw["verification"]["output"] = {  # type: ignore[index]
+        "max_bytes_per_command": 1024,
+        "max_bytes_per_round": 1023,
+    }
+    with pytest.raises(ConfigError, match="max_bytes_per_round must be at least"):
+        parse_config(raw, configuration_directory=Path.cwd())
 
 
 def test_agent_timeout_partial_overrides_and_summary(tmp_path):

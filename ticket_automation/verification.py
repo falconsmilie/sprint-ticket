@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -230,6 +229,7 @@ class VerificationProcessInfrastructureFailure:
     stderr: str
     message: str
     cleanup_confirmed: bool
+    capture_failed: bool = False
     stdout_capture: VerificationStreamCapture | None = None
     stderr_capture: VerificationStreamCapture | None = None
 
@@ -268,28 +268,13 @@ class SubprocessVerificationRunner:
             VerificationOutputSettings()
         )
         try:
-            parameters = inspect.signature(self._supervisor).parameters
-            if "stdout_sink" in parameters or any(
-                item.kind is inspect.Parameter.VAR_KEYWORD
-                for item in parameters.values()
-            ):
-                process = self._supervisor(
-                    command.argv,
-                    cwd=command.cwd,
-                    timeout_seconds=timeout_seconds,
-                    stdout_sink=capture.stdout,
-                    stderr_sink=capture.stderr,
-                )
-            else:
-                process = self._supervisor(
-                    command.argv,
-                    cwd=command.cwd,
-                    timeout_seconds=timeout_seconds,
-                )
-                if process.stdout:
-                    capture.stdout(process.stdout)
-                if process.stderr:
-                    capture.stderr(process.stderr)
+            process = self._supervisor(
+                command.argv,
+                cwd=command.cwd,
+                timeout_seconds=timeout_seconds,
+                stdout_sink=capture.stdout,
+                stderr_sink=capture.stderr,
+            )
             cleanup_confirmed = bool(
                 process.cleanup.tree_termination_confirmed
                 and process.cleanup.output_drained
@@ -302,9 +287,15 @@ class SubprocessVerificationRunner:
             )
             stdout = captures[0].excerpt
             stderr = captures[1].excerpt
-            if process.infrastructure_error is not None or not cleanup_confirmed:
-                detail = process.infrastructure_error or (
-                    "verification process cleanup could not be confirmed"
+            if (
+                capture.capture_failure is not None
+                or process.infrastructure_error is not None
+                or not cleanup_confirmed
+            ):
+                detail = (
+                    capture.capture_failure
+                    or process.infrastructure_error
+                    or ("verification process cleanup could not be confirmed")
                 )
                 raise VerificationProcessInfrastructureFailed(
                     VerificationProcessInfrastructureFailure(
@@ -312,6 +303,7 @@ class SubprocessVerificationRunner:
                         stderr=stderr,
                         message=detail,
                         cleanup_confirmed=cleanup_confirmed,
+                        capture_failed=capture.capture_failure is not None,
                         stdout_capture=captures[0],
                         stderr_capture=captures[1],
                     )
@@ -993,9 +985,11 @@ def _run_command(
         )
         artifact_layout.revalidate()
         kind = (
-            VerificationErrorKind.PROCESS_SUPERVISION_FAILED
-            if error.result.cleanup_confirmed
-            else VerificationErrorKind.CLEANUP_UNCERTAIN
+            VerificationErrorKind.CLEANUP_UNCERTAIN
+            if not error.result.cleanup_confirmed
+            else VerificationErrorKind.CAPTURE_FAILED
+            if error.result.capture_failed
+            else VerificationErrorKind.PROCESS_SUPERVISION_FAILED
         )
         return _command_error(
             command,
