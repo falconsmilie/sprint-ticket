@@ -19,7 +19,11 @@ from tests.helpers import (
     remove_directory_link,
     run_git,
 )
-from ticket_automation.config import ConfigError, VerificationCommand
+from ticket_automation.config import (
+    ConfigError,
+    VerificationCommand,
+    VerificationOutputSettings,
+)
 from ticket_automation.models import StopCategory, StopReason, WorkflowState
 from ticket_automation.persistence import PersistenceError
 from ticket_automation.resolved_config import RESOLVED_RUN_POLICY_SCHEMA_VERSION
@@ -1112,6 +1116,7 @@ def trusted_run_record(state: WorkflowState, repository_path: Path) -> RunRecord
 
 def trusted_resolved_policy(repository_path: Path) -> dict[str, object]:
     digest = "0" * 64
+    output = VerificationOutputSettings()
     declared = [
         "diagnostic-artifact-capture",
         "isolated-invocation",
@@ -1184,6 +1189,12 @@ def trusted_resolved_policy(repository_path: Path) -> dict[str, object]:
                 }
             ],
             "max_correction_rounds": 3,
+            "output": {
+                "max_bytes_per_command": output.max_bytes_per_command,
+                "max_bytes_per_round": output.max_bytes_per_round,
+                "excerpt_bytes_per_stream": output.excerpt_bytes_per_stream,
+                "review_summary_max_bytes": output.review_summary_max_bytes,
+            },
         },
         "ticket_automation": {
             "package": "ticket-automation",

@@ -215,8 +215,14 @@ def test_lifecycle_writes_only_numbered_attempt_evidence(tmp_path, monkeypatch):
     )
     verification = attempts[2].artifact_directory
     verification_result = json.loads((verification / "result.json").read_text())
-    assert verification_result["commands"][0]["stdout"] == "verification passed\n"
-    assert not list(verification.glob("*.log"))
+    command_result = verification_result["commands"][0]
+    assert command_result["stdout"]["excerpt"] == "verification passed\n"
+    assert command_result["stdout"]["raw_complete"] is True
+    assert command_result["stdout"]["artifact"]["path"] == ("command-001.stdout.log")
+    assert (verification / "command-001.stdout.log").read_text() == (
+        "verification passed\n"
+    )
+    assert (verification / "command-001.stderr.log").read_bytes() == b""
     assert (result.run_dir / "final.patch").is_file()
     assert (result.run_dir / "report.md").is_file()
     writable = latest_writable_attempt(result.run_dir)

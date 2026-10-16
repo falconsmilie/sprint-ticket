@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-import inspect
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,12 +34,6 @@ from .process_supervision import (
     OwnedProcessResult,
     run_owned_process,
 )
-from .verification_capture import (
-    OutputLimitReason,
-    VerificationCaptureSession,
-    VerificationRoundOutputBudget,
-    VerificationStreamCapture,
-)
 from .resolved_config import config_from_resolved_run_policy
 from .run_ownership import RunOwnership
 from .runs import (
@@ -53,6 +47,12 @@ from .runs import (
     load_baseline_record_for_owner,
     load_run_record,
     load_run_record_for_owner,
+)
+from .verification_capture import (
+    OutputLimitReason,
+    VerificationCaptureSession,
+    VerificationRoundOutputBudget,
+    VerificationStreamCapture,
 )
 from .verification_evidence import (
     VERIFICATION_ROUND_FORMAT,
@@ -263,75 +263,81 @@ class SubprocessVerificationRunner:
         *,
         timeout_seconds: float | None,
     ) -> VerificationProcessResult:
+        owns_capture = command.capture is None
         capture = command.capture or VerificationCaptureSession.temporary(
             VerificationOutputSettings()
         )
-        parameters = inspect.signature(self._supervisor).parameters
-        if "stdout_sink" in parameters or any(
-            item.kind is inspect.Parameter.VAR_KEYWORD
-            for item in parameters.values()
-        ):
-            process = self._supervisor(
-                command.argv,
-                cwd=command.cwd,
-                timeout_seconds=timeout_seconds,
-                stdout_sink=capture.stdout,
-                stderr_sink=capture.stderr,
-            )
-        else:
-            process = self._supervisor(
-                command.argv,
-                cwd=command.cwd,
-                timeout_seconds=timeout_seconds,
-            )
-            if process.stdout:
-                capture.stdout(process.stdout)
-            if process.stderr:
-                capture.stderr(process.stderr)
-        cleanup_confirmed = bool(
-            process.cleanup.tree_termination_confirmed
-            and process.cleanup.output_drained
-        )
-        captures = capture.finalize(
-            process_completed=not process.timed_out and process.returncode is not None,
-            output_drained=process.cleanup.output_drained,
-            external_failure=process.infrastructure_error,
-        )
-        stdout = captures[0].excerpt
-        stderr = captures[1].excerpt
-        if process.infrastructure_error is not None or not cleanup_confirmed:
-            detail = process.infrastructure_error or (
-                "verification process cleanup could not be confirmed"
-            )
-            raise VerificationProcessInfrastructureFailed(
-                VerificationProcessInfrastructureFailure(
-                    stdout=stdout,
-                    stderr=stderr,
-                    message=detail,
-                    cleanup_confirmed=cleanup_confirmed,
-                    stdout_capture=captures[0],
-                    stderr_capture=captures[1],
+        try:
+            parameters = inspect.signature(self._supervisor).parameters
+            if "stdout_sink" in parameters or any(
+                item.kind is inspect.Parameter.VAR_KEYWORD
+                for item in parameters.values()
+            ):
+                process = self._supervisor(
+                    command.argv,
+                    cwd=command.cwd,
+                    timeout_seconds=timeout_seconds,
+                    stdout_sink=capture.stdout,
+                    stderr_sink=capture.stderr,
                 )
-            )
-        if process.timed_out:
-            raise VerificationProcessTimedOut(
-                VerificationProcessTimeout(
-                    stdout=stdout,
-                    stderr=stderr,
-                    timeout_seconds=float(timeout_seconds or 0),
-                    stdout_capture=captures[0],
-                    stderr_capture=captures[1],
+            else:
+                process = self._supervisor(
+                    command.argv,
+                    cwd=command.cwd,
+                    timeout_seconds=timeout_seconds,
                 )
+                if process.stdout:
+                    capture.stdout(process.stdout)
+                if process.stderr:
+                    capture.stderr(process.stderr)
+            cleanup_confirmed = bool(
+                process.cleanup.tree_termination_confirmed
+                and process.cleanup.output_drained
             )
-        assert process.returncode is not None
-        return VerificationProcessResult(
-            returncode=process.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_capture=captures[0],
-            stderr_capture=captures[1],
-            cleanup_confirmed=cleanup_confirmed,
-        )
+            captures = capture.finalize(
+                process_completed=not process.timed_out
+                and process.returncode is not None,
+                output_drained=process.cleanup.output_drained,
+                external_failure=process.infrastructure_error,
+            )
+            stdout = captures[0].excerpt
+            stderr = captures[1].excerpt
+            if process.infrastructure_error is not None or not cleanup_confirmed:
+                detail = process.infrastructure_error or (
+                    "verification process cleanup could not be confirmed"
+                )
+                raise VerificationProcessInfrastructureFailed(
+                    VerificationProcessInfrastructureFailure(
+                        stdout=stdout,
+                        stderr=stderr,
+                        message=detail,
+                        cleanup_confirmed=cleanup_confirmed,
+                        stdout_capture=captures[0],
+                        stderr_capture=captures[1],
+                    )
+                )
+            if process.timed_out:
+                raise VerificationProcessTimedOut(
+                    VerificationProcessTimeout(
+                        stdout=stdout,
+                        stderr=stderr,
+                        timeout_seconds=float(timeout_seconds or 0),
+                        stdout_capture=captures[0],
+                        stderr_capture=captures[1],
+                    )
+                )
+            assert process.returncode is not None
+            return VerificationProcessResult(
+                returncode=process.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_capture=captures[0],
+                stderr_capture=captures[1],
+                cleanup_confirmed=cleanup_confirmed,
+            )
+        finally:
+            if owns_capture:
+                capture.cleanup_temporary()
 
 
 @dataclass(frozen=True)
@@ -909,10 +915,9 @@ def _run_command(
 ) -> VerificationCommandResult:
     started = _utcnow(clock)
     try:
-        session = VerificationCaptureSession(
-            directory=artifact_layout.attempt_root,
+        session = VerificationCaptureSession.temporary(
+            output_policy,
             ordinal=ordinal,
-            policy=output_policy,
             round_budget=round_budget,
         )
     except (OSError, ValueError) as error:
@@ -934,10 +939,12 @@ def _run_command(
             timeout_seconds=command.timeout_seconds,
         )
     except FileNotFoundError as error:
-        captures = session.finalize(
+        captures = _finalize_and_publish_capture(
+            session,
             process_completed=False,
             output_drained=True,
             external_failure=str(error),
+            artifact_layout=artifact_layout,
         )
         artifact_layout.revalidate()
         return _command_error(
@@ -955,9 +962,11 @@ def _run_command(
     except VerificationProcessTimedOut as error:
         if error.result.stdout_capture is None:
             session.retain_legacy_text(error.result.stdout, error.result.stderr)
-        captures = session.finalize(
+        captures = _finalize_and_publish_capture(
+            session,
             process_completed=False,
             output_drained=True,
+            artifact_layout=artifact_layout,
         )
         artifact_layout.revalidate()
         return _command_error(
@@ -975,10 +984,12 @@ def _run_command(
     except VerificationProcessInfrastructureFailed as error:
         if error.result.stdout_capture is None:
             session.retain_legacy_text(error.result.stdout, error.result.stderr)
-        captures = session.finalize(
+        captures = _finalize_and_publish_capture(
+            session,
             process_completed=False,
             output_drained=error.result.cleanup_confirmed,
             external_failure=error.result.message,
+            artifact_layout=artifact_layout,
         )
         artifact_layout.revalidate()
         kind = (
@@ -999,10 +1010,12 @@ def _run_command(
             cleanup_confirmed=error.result.cleanup_confirmed,
         )
     except OSError as error:
-        captures = session.finalize(
+        captures = _finalize_and_publish_capture(
+            session,
             process_completed=False,
             output_drained=True,
             external_failure=str(error),
+            artifact_layout=artifact_layout,
         )
         artifact_layout.revalidate()
         return _command_error(
@@ -1017,11 +1030,17 @@ def _run_command(
             process_started=False,
             cleanup_confirmed=None,
         )
+    except BaseException:
+        session.finalize(process_completed=False, output_drained=False)
+        session.cleanup_temporary()
+        raise
     if process.stdout_capture is None:
         session.retain_legacy_text(process.stdout, process.stderr)
-    captures = session.finalize(
+    captures = _finalize_and_publish_capture(
+        session,
         process_completed=True,
         output_drained=process.cleanup_confirmed,
+        artifact_layout=artifact_layout,
     )
     artifact_layout.revalidate()
     ended = _utcnow(clock)
@@ -1071,7 +1090,9 @@ def _run_command(
         started_at=format_timestamp(started),
         ended_at=format_timestamp(ended),
         duration_seconds=(ended - started).total_seconds(),
-        status=VerificationStatus.PASS if process.returncode == 0 else VerificationStatus.FAIL,
+        status=VerificationStatus.PASS
+        if process.returncode == 0
+        else VerificationStatus.FAIL,
         exit_code=process.returncode,
         stdout_capture=captures[0],
         stderr_capture=captures[1],
@@ -1081,6 +1102,28 @@ def _run_command(
         max_bytes_per_round=output_policy.max_bytes_per_round,
         excerpt_bytes_per_stream=output_policy.excerpt_bytes_per_stream,
     )
+
+
+def _finalize_and_publish_capture(
+    session: VerificationCaptureSession,
+    *,
+    process_completed: bool,
+    output_drained: bool,
+    artifact_layout: AttemptArtifactLayout,
+    external_failure: str | None = None,
+) -> tuple[VerificationStreamCapture, VerificationStreamCapture]:
+    try:
+        captures = session.finalize(
+            process_completed=process_completed,
+            output_drained=output_drained,
+            external_failure=external_failure,
+        )
+        artifact_layout.revalidate()
+        session.publish_to(artifact_layout.attempt_root)
+        artifact_layout.revalidate()
+        return captures
+    finally:
+        session.cleanup_temporary()
 
 
 def _command_error(
@@ -1269,6 +1312,8 @@ def _verification_failures(
         for item in commands
         if item.failed
     )
+
+
 def _utcnow(clock: Callable[[], datetime] | None) -> datetime:
     value = datetime.now(UTC) if clock is None else clock()
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

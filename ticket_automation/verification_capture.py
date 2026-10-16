@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .config import VerificationOutputSettings
+from .persistence import atomic_copy_file
 
 
 class OutputLimitReason(StrEnum):
@@ -68,8 +69,7 @@ class VerificationRoundOutputBudget:
                 return False
             command_remaining = max(
                 0,
-                self.policy.max_bytes_per_command
-                - sink.session.retained_bytes,
+                self.policy.max_bytes_per_command - sink.session.retained_bytes,
             )
             round_remaining = max(
                 0,
@@ -80,9 +80,7 @@ class VerificationRoundOutputBudget:
                 try:
                     sink._retain(chunk[:allowed])
                 except (OSError, ValueError) as error:
-                    sink.session.capture_failure = (
-                        f"{type(error).__name__}: {error}"
-                    )
+                    sink.session.capture_failure = f"{type(error).__name__}: {error}"
                     return False
                 sink.session.retained_bytes += allowed
                 self.retained_bytes += allowed
@@ -204,16 +202,24 @@ class VerificationCaptureSession:
         except BaseException:
             self.stdout.close()
             raise
-        self._finalized: tuple[VerificationStreamCapture, VerificationStreamCapture] | None = None
+        self._finalized: (
+            tuple[VerificationStreamCapture, VerificationStreamCapture] | None
+        ) = None
 
     @classmethod
-    def temporary(cls, policy: VerificationOutputSettings) -> VerificationCaptureSession:
+    def temporary(
+        cls,
+        policy: VerificationOutputSettings,
+        *,
+        ordinal: int = 1,
+        round_budget: VerificationRoundOutputBudget | None = None,
+    ) -> VerificationCaptureSession:
         owner = tempfile.TemporaryDirectory(prefix="ticket-automation-verification-")
         return cls(
             directory=Path(owner.name),
-            ordinal=1,
+            ordinal=ordinal,
             policy=policy,
-            round_budget=VerificationRoundOutputBudget(policy),
+            round_budget=round_budget or VerificationRoundOutputBudget(policy),
             temporary_owner=owner,
         )
 
@@ -234,7 +240,9 @@ class VerificationCaptureSession:
     ) -> tuple[VerificationStreamCapture, VerificationStreamCapture]:
         if self._finalized is not None:
             return self._finalized
-        failures = [value for value in (self.capture_failure, external_failure) if value]
+        failures = [
+            value for value in (self.capture_failure, external_failure) if value
+        ]
         close_failures = [self.stdout.close(), self.stderr.close()]
         failures.extend(value for value in close_failures if value)
         failure = "; ".join(failures) or None
@@ -251,6 +259,27 @@ class VerificationCaptureSession:
             self.stderr.evidence(raw_complete=complete, capture_failure=failure),
         )
         return self._finalized
+
+    def cleanup_temporary(self) -> None:
+        """Close and remove storage owned by ``temporary()``."""
+
+        owner = self._temporary_owner
+        if owner is None:
+            return
+        self.stdout.close()
+        self.stderr.close()
+        owner.cleanup()
+        self._temporary_owner = None
+
+    def publish_to(self, directory: Path) -> None:
+        """Publish finalized raw logs to their authoritative attempt directory."""
+
+        if self._finalized is None:
+            raise VerificationCaptureError(
+                "verification capture must be finalized before publication"
+            )
+        atomic_copy_file(self.stdout.path, directory / self.stdout.relative_path)
+        atomic_copy_file(self.stderr.path, directory / self.stderr.relative_path)
 
 
 _EXCERPT_MARKER = b"\n... <middle omitted; inspect owned raw artifact> ...\n"
@@ -276,7 +305,9 @@ def _render_excerpt(
     head_budget = available // 4
     tail_budget = available - head_budget
     rendered_head = _fit_utf8(head.decode("utf-8", errors="replace"), head_budget)
-    rendered_tail = _fit_utf8(tail.decode("utf-8", errors="replace"), tail_budget, tail=True)
+    rendered_tail = _fit_utf8(
+        tail.decode("utf-8", errors="replace"), tail_budget, tail=True
+    )
     rendered = rendered_head + marker + rendered_tail
     return _fit_utf8(rendered, max_bytes), True
 
