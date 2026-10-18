@@ -15,6 +15,7 @@ from .application.agent_execution import (
     ProviderId,
     RepositoryAccess,
 )
+from .inspection import InspectionPolicy
 
 DEFAULT_MAX_CORRECTION_ROUNDS = 1
 DEFAULT_AGENT_TIMEOUT_SECONDS = 60 * 60
@@ -23,7 +24,9 @@ DEFAULT_MAX_BYTES_PER_ROUND = 256 * 1024 * 1024
 DEFAULT_EXCERPT_BYTES_PER_STREAM = 8192
 DEFAULT_REVIEW_SUMMARY_MAX_BYTES = 65536
 SECRET_FIELD_MARKERS = ("secret", "password", "token", "api_key", "apikey")
-_TOP_LEVEL_SECTIONS = frozenset({"project", "runner", "agents", "verification"})
+_TOP_LEVEL_SECTIONS = frozenset(
+    {"project", "runner", "agents", "verification", "inspection"}
+)
 
 
 class ConfigError(ValueError):
@@ -174,6 +177,7 @@ class AppConfig:
     verification: VerificationSettings
     source_files: tuple[Path, ...]
     configuration_directory: Path
+    inspection: InspectionPolicy = field(default_factory=InspectionPolicy)
 
 
 def load_config(config_dir: Path | str | None = None) -> AppConfig:
@@ -208,6 +212,9 @@ def parse_config(
     runner = _require_table(raw_config, "runner")
     agents = _require_table(raw_config, "agents")
     verification = _require_table(raw_config, "verification")
+    inspection = raw_config.get("inspection", {})
+    if not isinstance(inspection, dict):
+        raise ConfigError("inspection must be a configuration table.")
     return AppConfig(
         project=ProjectSettings(
             name=_require_non_empty_string(project, "project.name"),
@@ -231,6 +238,7 @@ def parse_config(
         ),
         source_files=source_files,
         configuration_directory=configuration_directory,
+        inspection=_parse_inspection_policy(inspection),
     )
 
 
@@ -278,6 +286,10 @@ def format_config_summary(
             "Runner",
             f"  max correction rounds: {config.runner.max_correction_rounds}",
             "",
+            "Repository inspection",
+            f"  operation deadline: {config.inspection.timeout_seconds}s",
+            f"  Git command ceiling: {config.inspection.command_timeout_seconds}s",
+            "",
             "Agent assignments",
             assignments,
             "",
@@ -317,6 +329,10 @@ def _read_toml_file(path: Path) -> dict[str, Any]:
 def _application_defaults() -> dict[str, Any]:
     return {
         "runner": {"max_correction_rounds": DEFAULT_MAX_CORRECTION_ROUNDS},
+        "inspection": {
+            "timeout_seconds": InspectionPolicy().timeout_seconds,
+            "command_timeout_seconds": InspectionPolicy().command_timeout_seconds,
+        },
         "verification": {
             "output": {
                 "max_bytes_per_command": DEFAULT_MAX_BYTES_PER_COMMAND,
@@ -539,6 +555,26 @@ def _parse_verification_output(
     return VerificationOutputSettings(**values)
 
 
+def _parse_inspection_policy(raw: dict[str, Any]) -> InspectionPolicy:
+    names = {"timeout_seconds", "command_timeout_seconds"}
+    unknown = sorted(set(raw) - names)
+    if unknown:
+        raise ConfigError("Unknown inspection field(s): " + ", ".join(unknown) + ".")
+    defaults = InspectionPolicy()
+    values = {
+        name: (
+            getattr(defaults, name)
+            if name not in raw
+            else _require_positive_int(raw, name, f"inspection.{name}")
+        )
+        for name in names
+    }
+    try:
+        return InspectionPolicy(**values)
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+
+
 def _freeze_mapping(
     value: Mapping[str, object],
     *,
@@ -602,6 +638,7 @@ __all__ = [
     "AgentSettings",
     "AppConfig",
     "ConfigError",
+    "InspectionPolicy",
     "ProjectSettings",
     "RunnerSettings",
     "VerificationCommand",

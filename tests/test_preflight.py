@@ -17,6 +17,7 @@ from ticket_automation.application.ports.preflight import PreflightStatus
 from ticket_automation.composition import prepare_production_agents
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
+from ticket_automation.inspection import InspectionFailure
 from ticket_automation.locking import canonical_repository_identity
 from ticket_automation.preflight import run_preflight as combine_preflight
 
@@ -35,6 +36,33 @@ def check(result, name: str):
 
 def provider_check(result, suffix: str):
     return next(item for item in result.checks if item.name.endswith(f": {suffix}"))
+
+
+def test_repository_path_timeout_is_actionable_preflight_failure(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    failure = InspectionFailure(
+        operation="common repository preflight",
+        step="check configured repository path",
+        limit_seconds=1,
+        elapsed_seconds=1,
+        reason="the shared operation deadline was reached",
+    )
+
+    def fail_worker(*args, **kwargs):
+        del args, kwargs
+        raise failure
+
+    monkeypatch.setattr(preflight_module, "run_inspection_worker", fail_worker)
+    result = combine_preflight(
+        make_config(repo),
+        provider_result=preflight_module.PreflightResult(()),
+    )
+
+    assert not result.passed
+    repository = check(result, "Repository")
+    assert repository.status is PreflightStatus.FAIL
+    assert "shared operation deadline" in repository.message
 
 
 @pytest.mark.skipif(
@@ -105,6 +133,36 @@ def test_dirty_decision_comes_from_canonical_snapshot(monkeypatch, tmp_path):
 
     assert not result.passed
     assert check(result, "Working tree").status == PreflightStatus.FAIL
+
+
+@pytest.mark.skipif(
+    GIT is None, reason="git executable is required for preflight tests"
+)
+def test_dirty_path_listing_timeout_is_an_actionable_preflight_failure(
+    monkeypatch, tmp_path
+):
+    repo = create_git_repo(tmp_path / "repo")
+    (repo / "file.txt").write_text("dirty\n", encoding="utf-8")
+    failure = InspectionFailure(
+        operation="common repository preflight",
+        step="git diff --name-only",
+        limit_seconds=1,
+        elapsed_seconds=1,
+        reason="the shared operation deadline was reached",
+    )
+
+    def fail_listing(self):
+        del self
+        raise failure
+
+    monkeypatch.setattr(GitRepository, "unstaged_files", fail_listing)
+
+    result = configured_preflight(make_config(repo))
+
+    assert not result.passed
+    working_tree = check(result, "Working tree")
+    assert working_tree.status is PreflightStatus.FAIL
+    assert "shared operation deadline" in working_tree.message
 
 
 @pytest.mark.skipif(

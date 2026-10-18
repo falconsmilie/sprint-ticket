@@ -66,6 +66,7 @@ from ticket_automation.domain.task_results import (
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
 from ticket_automation.implementation import run_implementation_stage
+from ticket_automation.inspection import InspectionPolicy
 from ticket_automation.models import (
     AttemptPhase,
     AttemptStatus,
@@ -891,6 +892,62 @@ def test_resume_preflight_rejects_a_linked_attempt_directory(
         assert "Attempt evidence is invalid" in problem
     finally:
         remove_directory_link(record.artifact_directory)
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_resume_repository_check_and_snapshot_share_stored_inspection_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = create_git_repo(tmp_path / "target")
+    config = make_config(repository)
+    ticket = tmp_path / "TA-CORR-001.md"
+    ticket.write_text("# Ticket\n", encoding="utf-8")
+    snapshot = create_trusted_prepared_run(
+        config,
+        ticket,
+        runs_dir=tmp_path / "runs",
+        clock=fixed_clock,
+    )
+    later_config = replace(
+        config,
+        inspection=InspectionPolicy(
+            timeout_seconds=7,
+            command_timeout_seconds=3,
+        ),
+    )
+    observed_budgets = []
+    original_repository_check = GitRepository.is_repository
+    original_capture = WorkspaceSnapshot.capture.__func__
+
+    def record_repository_check(self):
+        observed_budgets.append(self.budget)
+        return original_repository_check(self)
+
+    def record_capture(cls, inspected_repository, *, budget=None, policy=None):
+        observed_budgets.append(budget or inspected_repository.budget)
+        return original_capture(
+            cls,
+            inspected_repository,
+            budget=budget,
+            policy=policy,
+        )
+
+    monkeypatch.setattr(GitRepository, "is_repository", record_repository_check)
+    monkeypatch.setattr(WorkspaceSnapshot, "capture", classmethod(record_capture))
+
+    problem = resume_preflight_problem(
+        later_config,
+        snapshot.run_dir,
+        snapshot.run_record,
+    )
+
+    assert problem is None
+    assert len(observed_budgets) == 2
+    assert observed_budgets[0] is observed_budgets[1]
+    assert observed_budgets[0].operation == "resume repository preflight"
+    assert observed_budgets[0].policy == snapshot.run_record.resolved_policy.inspection
+    assert observed_budgets[0].policy != later_config.inspection
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required")

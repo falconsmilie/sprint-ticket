@@ -39,6 +39,7 @@ from ..models import (
     AttemptStatus,
     ResultArtifactRole,
     StageOutcome,
+    StopCategory,
     WorkflowState,
 )
 from ..persistence import PersistenceError, atomic_write_text
@@ -185,6 +186,16 @@ class FilesystemTerminalReportPublisher:
             return None
         except ValueError:
             return None
+        if (
+            run_record.stop_reason is not None
+            and run_record.stop_reason.category is StopCategory.REPOSITORY_UNCERTAIN
+        ):
+            self.publish_minimal(
+                run_dir,
+                run_record,
+                run_ownership=run_ownership,
+            )
+            return None
         if run_record.state is WorkflowState.READY_FOR_HUMAN:
             try:
                 return run_report_stage(
@@ -198,6 +209,39 @@ class FilesystemTerminalReportPublisher:
             run_ownership=run_ownership,
         )
         return None
+
+    def publish_minimal(
+        self,
+        run_dir: Path,
+        run_record: RunRecord,
+        *,
+        run_ownership: RunOwnership | None = None,
+    ) -> None:
+        """Render persisted stop evidence without touching the target repository."""
+
+        run_path = (
+            validate_unlinked_run_directory(run_dir)
+            if run_ownership is None
+            else run_ownership.validate_run_path(run_dir)
+        )
+        path = run_path / FINAL_REPORT_FILE
+        if run_ownership is not None:
+            run_ownership.validate_descendant(path)
+        reason = run_record.terminal_reason or "Repository inspection was incomplete."
+        _write_text(
+            path,
+            "\n".join(
+                (
+                    "# TicketAutomation terminal report",
+                    "",
+                    f"- Run: `{run_record.run_id}`",
+                    f"- State: `{run_record.state.value}`",
+                    "- Current repository state: unknown (inspection incomplete)",
+                    f"- Reason: {reason}",
+                    "",
+                )
+            ),
+        )
 
 
 def run_report_stage(
@@ -317,7 +361,10 @@ def collect_report_context(
     run_path = Path(run_dir)
     if run_ownership is not None:
         run_path = run_ownership.validate_run_path(run_path)
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    ).for_operation("report repository collection")
     patch = (
         patch_bytes
         if patch_bytes is not None
@@ -366,7 +413,7 @@ def collect_report_context(
     )
     changed_files = _changed_files_or_empty(repository, run_record)
     diff_stats = _diff_stats_or_empty(repository, run_record)
-    safety = inspect_git_safety(run_record)
+    safety = inspect_git_safety(run_record, repository=repository)
     try:
         final_review = _latest_review_result(
             run_path,
@@ -476,8 +523,15 @@ def render_final_report(context: ReportViewModel) -> str:
     return "\n".join(lines)
 
 
-def inspect_git_safety(run_record: RunRecord) -> GitSafetyStatus:
-    repository = GitRepository(Path(run_record.target_repository_path))
+def inspect_git_safety(
+    run_record: RunRecord,
+    *,
+    repository: GitRepository | None = None,
+) -> GitSafetyStatus:
+    repository = repository or GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    ).for_operation("report repository safety inspection")
     try:
         snapshot = WorkspaceSnapshot.capture(repository)
     except (GitCommandError, OSError, RuntimeError, ValueError) as error:

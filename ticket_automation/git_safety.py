@@ -5,12 +5,19 @@ import json
 import os
 import re
 import stat
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .audit import physical_tracked_diff
 from .git import GitCommandError, GitRepository
+from .inspection import (
+    InspectionBudget,
+    InspectionFailure,
+    InspectionPolicy,
+    run_inspection_worker,
+)
 from .workspace_guard import capture_workspace_environment_snapshot
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -57,11 +64,13 @@ class WorkspaceSnapshot:
     def __post_init__(self) -> None:
         errors = set(self.inspection_errors)
         repository_value = Path(self.repository_path)
-        try:
-            repository_path = repository_value.resolve(strict=False)
-        except OSError as error:
-            repository_path = repository_value.absolute()
-            errors.add(f"repository-path: {error}")
+        # Capture resolves the path inside a supervised worker. Construction and
+        # deserialization must not start a second, unbudgeted filesystem probe.
+        repository_path = (
+            repository_value
+            if repository_value.is_absolute()
+            else repository_value.absolute()
+        )
         object.__setattr__(
             self,
             "repository_path",
@@ -134,8 +143,11 @@ class WorkspaceSnapshot:
     def capture(
         cls,
         repository: GitRepository | Path | str,
+        *,
+        budget: InspectionBudget | None = None,
+        policy: InspectionPolicy | None = None,
     ) -> WorkspaceSnapshot:
-        return capture_workspace_snapshot(repository)
+        return capture_workspace_snapshot(repository, budget=budget, policy=policy)
 
     @property
     def fingerprint(self) -> str:
@@ -205,40 +217,68 @@ class WorkspaceSnapshot:
 
 def capture_workspace_snapshot(
     repository: GitRepository | Path | str,
+    *,
+    budget: InspectionBudget | None = None,
+    policy: InspectionPolicy | None = None,
 ) -> WorkspaceSnapshot:
-    git_repository = (
-        repository
-        if isinstance(repository, GitRepository)
-        else GitRepository(Path(repository))
+    selected_policy = (
+        repository.policy
+        if isinstance(repository, GitRepository) and policy is None
+        else (InspectionPolicy() if policy is None else policy)
     )
+    operation_budget = budget or InspectionBudget("workspace snapshot", selected_policy)
+    repository_path_value = (
+        repository.path if isinstance(repository, GitRepository) else Path(repository)
+    )
+    if isinstance(repository, GitRepository):
+        git_repository = copy(repository)
+        git_repository.policy = selected_policy
+        git_repository.budget = operation_budget
+    else:
+        git_repository = GitRepository(
+            repository_path_value,
+            policy=selected_policy,
+            budget=operation_budget,
+        )
     errors: list[str] = []
-    try:
-        repository_path = git_repository.path.resolve(strict=False)
-    except OSError as error:
-        repository_path = git_repository.path.absolute()
-        errors.append(f"repository-path: {error}")
+    repository_path, repository_path_error = run_inspection_worker(
+        _resolve_repository_path,
+        (git_repository.path,),
+        budget=operation_budget,
+        step="resolve repository path",
+    )
+    if repository_path_error is not None:
+        errors.append(f"repository-path: {repository_path_error}")
 
     branch: str | None = None
     try:
         branch = git_repository.current_branch()
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"branch: {error}")
 
     head_sha: str | None = None
     try:
         head_sha = git_repository.head_sha()
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"HEAD: {error}")
 
     staged_paths: tuple[str, ...] = ()
     try:
         staged_paths = git_repository.staged_files()
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"staging: {error}")
 
     staged_diff_sha256: str | None = None
     try:
         staged_diff_sha256 = _sha256(git_repository.staged_diff())
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"staged-diff: {error}")
 
@@ -246,6 +286,8 @@ def capture_workspace_snapshot(
     cleanliness_filter_error: GitCommandError | None = None
     try:
         has_unstaged_changes = git_repository.has_unstaged_changes()
+    except InspectionFailure:
+        raise
     except GitCommandError as error:
         if "clean filter" in str(error):
             cleanliness_filter_error = error
@@ -262,6 +304,8 @@ def capture_workspace_snapshot(
             tracked_diff_sha256 = _sha256(
                 physical_tracked_diff(git_repository, head_sha)
             )
+        except InspectionFailure:
+            raise
         except (OSError, RuntimeError, ValueError) as error:
             errors.append(f"tracked-worktree: {error}")
 
@@ -278,39 +322,48 @@ def capture_workspace_snapshot(
     untracked_file_modes: tuple[tuple[str, str], ...] = ()
     try:
         untracked_paths = git_repository.untracked_files()
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"untracked-paths: {error}")
     else:
         hashes: list[tuple[str, str]] = []
         modes: list[tuple[str, str]] = []
         for relative_path in sorted(untracked_paths):
+            operation_budget.check(f"inspect untracked entry {relative_path}")
             try:
-                physical_path, ancestor_states = _validated_untracked_path(
-                    repository_path,
-                    relative_path,
-                )
-                git_mode, content_hash = _untracked_entry_identity(
-                    physical_path,
-                    maximum_bytes=MAX_UNTRACKED_FILE_BYTES,
-                )
-                _require_unchanged_untracked_ancestors(
-                    relative_path,
-                    ancestor_states,
+                git_mode, content_hash = run_inspection_worker(
+                    _inspect_untracked_entry_worker,
+                    (
+                        repository_path,
+                        relative_path,
+                        MAX_UNTRACKED_FILE_BYTES,
+                    ),
+                    budget=operation_budget,
+                    step=f"inspect and hash untracked entry {relative_path}",
                 )
                 hashes.append((relative_path, content_hash))
                 modes.append((relative_path, git_mode))
             except (OSError, ValueError) as error:
                 errors.append(f"untracked-content:{relative_path}: {error}")
+            operation_budget.confirm_before_deadline(
+                f"inspect untracked entry {relative_path}"
+            )
         untracked_file_hashes = tuple(hashes)
         untracked_file_modes = tuple(modes)
 
     environment_roots: tuple[str, ...] = ()
     try:
-        environment_scan = capture_workspace_environment_snapshot(repository_path)
+        environment_scan = capture_workspace_environment_snapshot(
+            repository_path,
+            budget=operation_budget,
+        )
         environment_roots = tuple(
             _relative_path(environment.root_path, repository_path)
             for environment in environment_scan.environments
         )
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(f"environment-roots: {error}")
     else:
@@ -470,7 +523,10 @@ def workspace_safety_changes(
                 message="Workspace safety could not be established.",
             )
         )
-    expected_path = Path(expected_repository_path).resolve(strict=False)
+    expected_value = Path(expected_repository_path)
+    expected_path = (
+        expected_value if expected_value.is_absolute() else expected_value.absolute()
+    )
     if snapshot.repository_path != expected_path:
         changes.append(
             _change(
@@ -583,14 +639,22 @@ def _untracked_entry_identity(
     path: Path,
     *,
     maximum_bytes: int,
+    budget: InspectionBudget | None = None,
+    step: str = "hash untracked entry",
 ) -> tuple[str, str]:
+    if budget is not None:
+        budget.check(step)
     initial = path.lstat()
+    if budget is not None:
+        budget.confirm_before_deadline(step)
     if stat.S_ISLNK(initial.st_mode):
         link_target = os.readlink(path)
         target_bytes = (
             link_target if isinstance(link_target, bytes) else os.fsencode(link_target)
         )
         final = path.lstat()
+        if budget is not None:
+            budget.confirm_before_deadline(step)
         if not stat.S_ISLNK(final.st_mode) or not _same_entry_state(initial, final):
             raise OSError("Untracked symbolic link changed while it was inspected.")
         return _SYMBOLIC_LINK_MODE, _sha256(target_bytes)
@@ -601,6 +665,8 @@ def _untracked_entry_identity(
         path,
         initial=initial,
         maximum_bytes=maximum_bytes,
+        budget=budget,
+        step=step,
     )
 
 
@@ -609,6 +675,8 @@ def _regular_file_sha256(
     *,
     initial: os.stat_result,
     maximum_bytes: int,
+    budget: InspectionBudget | None = None,
+    step: str = "hash untracked entry",
 ) -> str:
     digest = hashlib.sha256()
     flags = os.O_RDONLY
@@ -631,6 +699,8 @@ def _regular_file_sha256(
 
         observed = 0
         while True:
+            if budget is not None:
+                budget.check(step)
             chunk = os.read(descriptor, min(1024 * 1024, maximum_bytes - observed + 1))
             if not chunk:
                 break
@@ -644,6 +714,8 @@ def _regular_file_sha256(
 
         final = os.fstat(descriptor)
         final_entry = path.lstat()
+        if budget is not None:
+            budget.confirm_before_deadline(step)
         _validate_regular_entry(final, maximum_bytes=maximum_bytes)
         _validate_regular_entry(final_entry, maximum_bytes=maximum_bytes)
         if not (
@@ -660,6 +732,23 @@ def _regular_file_sha256(
         return digest.hexdigest()
     finally:
         os.close(descriptor)
+
+
+def _inspect_untracked_entry_worker(
+    repository_path: Path,
+    relative_path: str,
+    maximum_bytes: int,
+) -> tuple[str, str]:
+    physical_path, ancestor_states = _validated_untracked_path(
+        repository_path,
+        relative_path,
+    )
+    identity = _untracked_entry_identity(
+        physical_path,
+        maximum_bytes=maximum_bytes,
+    )
+    _require_unchanged_untracked_ancestors(relative_path, ancestor_states)
+    return identity
 
 
 def _validate_regular_entry(
@@ -746,7 +835,8 @@ def _is_sha256(value: object) -> bool:
 
 
 def _relative_path(path: Path, repository_path: Path) -> str:
-    resolved_path = path.resolve(strict=False)
+    # Both values originate from the supervised capture worker and are absolute.
+    resolved_path = path
     try:
         return resolved_path.relative_to(repository_path).as_posix() or "."
     except ValueError:
@@ -758,6 +848,13 @@ def _canonical_path(value: str) -> str:
     while canonical.startswith("./"):
         canonical = canonical[2:]
     return canonical or "."
+
+
+def _resolve_repository_path(path: Path) -> tuple[Path, str | None]:
+    try:
+        return path.resolve(strict=False), None
+    except OSError as error:
+        return path.absolute(), str(error)
 
 
 def _inspection_label(snapshot: WorkspaceSnapshot) -> str:

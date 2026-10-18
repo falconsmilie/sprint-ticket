@@ -21,6 +21,7 @@ from .attempts import (
 from .config import AppConfig, VerificationCommand, VerificationOutputSettings
 from .git import GitRepository
 from .git_safety import WorkspaceChange, WorkspaceSnapshot, workspace_safety_changes
+from .inspection import InspectionFailure
 from .models import (
     PHASE_DEFINITIONS,
     AttemptPhase,
@@ -518,7 +519,10 @@ def run_baseline_verification_stage(
         if run_ownership is None
         else load_baseline_record_for_owner(run_ownership)
     )
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     try:
         snapshot = WorkspaceSnapshot.capture(repository)
         violations = _baseline_violations(
@@ -529,6 +533,8 @@ def run_baseline_verification_stage(
             run_ownership=run_ownership,
         )
         before = snapshot.fingerprint
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         snapshot = None
         before = None
@@ -620,8 +626,13 @@ def run_verification_stage(
         raise VerificationError("Verification requires VERIFYING state.")
     try:
         before = WorkspaceSnapshot.capture(
-            GitRepository(Path(run_record.target_repository_path))
+            GitRepository(
+                Path(run_record.target_repository_path),
+                policy=run_record.resolved_policy.inspection,
+            )
         ).fingerprint
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError):
         before = None
     owned_attempt = start_attempt(
@@ -682,7 +693,10 @@ def _run_verification_stage(
     )
     assert attempt.artifact_layout is not None
     artifact_layout = attempt.artifact_layout
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     selected_round = (
         run_record.current_correction_round if round_index is None else round_index
     )
@@ -690,6 +704,8 @@ def _run_verification_stage(
         snapshot = WorkspaceSnapshot.capture(repository)
         before = snapshot.fingerprint
         violations = _verification_violations(repository, run_record, snapshot)
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         snapshot = None
         before = None
@@ -845,8 +861,13 @@ def _finish_stage(
         )
     try:
         after = WorkspaceSnapshot.capture(
-            GitRepository(Path(run_record.target_repository_path))
+            GitRepository(
+                Path(run_record.target_repository_path),
+                policy=run_record.resolved_policy.inspection,
+            )
         ).fingerprint
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError):
         after = None
     process_started = _round_process_started(round_result.commands)
@@ -1259,6 +1280,8 @@ def _after_violations(
         return ()
     try:
         return _as_violations(before.compare(WorkspaceSnapshot.capture(repository)))
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         return (
             VerificationSafetyViolation(

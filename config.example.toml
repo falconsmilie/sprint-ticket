@@ -8,6 +8,12 @@ protected_branches = ["main", "master"]
 [runner]
 max_correction_rounds = 1
 
+# One shared monotonic work allowance per repository inspection operation.
+# Git commands use the smaller of the remaining operation time and their ceiling.
+[inspection]
+timeout_seconds = 120
+command_timeout_seconds = 30
+
 # Agent work deadlines are provider-neutral and snapshotted when a run is created.
 # Omit this table (or an individual key) to use the 3600-second default.
 [agents.timeouts]

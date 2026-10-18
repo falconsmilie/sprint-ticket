@@ -29,6 +29,7 @@ from ticket_automation.application.lifecycle.contracts import (
 )
 from ticket_automation.application.lifecycle.progress import LifecycleProgress
 from ticket_automation.attempts import load_attempt_records
+from ticket_automation.inspection import InspectionFailure
 from ticket_automation.models import (
     AttemptStatus,
     StageOutcome,
@@ -394,6 +395,69 @@ class RaisingHandler:
     def handle(self, context: StageContext):
         del context
         raise RuntimeError("stub handler failed")
+
+
+@dataclass
+class InspectionFailureHandler:
+    calls: int = 0
+
+    def handle(self, context: StageContext):
+        del context
+        self.calls += 1
+        raise InspectionFailure(
+            operation="stage safety inspection",
+            step="git status",
+            limit_seconds=1.0,
+            elapsed_seconds=1.0,
+            reason="the shared operation deadline was reached",
+        )
+
+
+@dataclass
+class MinimalOnlyPublisher:
+    normal_calls: int = 0
+    minimal_calls: int = 0
+
+    def publish(self, run_dir, run_record, *, run_ownership=None):
+        del run_dir, run_record, run_ownership
+        self.normal_calls += 1
+
+    def publish_minimal(self, run_dir, run_record, *, run_ownership=None):
+        del run_dir, run_record, run_ownership
+        self.minimal_calls += 1
+
+
+def test_inspection_timeout_stops_owned_lifecycle_without_normal_report(tmp_path):
+    workspace = build_lifecycle_workspace(tmp_path)
+    snapshot = create_test_run_snapshot(
+        workspace.config,
+        workspace.ticket,
+        runs_dir=workspace.runs_dir,
+        clock=TickingClock(),
+    )
+    handler = InspectionFailureHandler()
+    publisher = MinimalOnlyPublisher()
+
+    result = LifecycleController(
+        handlers={WorkflowState.PREPARING: handler},
+        progress=LifecycleProgress(),
+        repository_lock=RecordingLock(),
+        report_publisher=publisher,
+        clock=TickingClock(),
+    ).drive_safely(
+        snapshot.run_dir,
+        snapshot.preflight_result,
+        snapshot.run_record,
+        exception_prefix="Internal TicketAutomation exception",
+    )
+
+    assert handler.calls == 1
+    assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
+    assert result.run_record.stop_reason is not None
+    assert result.run_record.stop_reason.category is StopCategory.REPOSITORY_UNCERTAIN
+    assert "stage safety inspection" in result.run_record.stop_reason.message
+    assert publisher.normal_calls == 0
+    assert publisher.minimal_calls == 1
 
 
 def test_handler_exception_uses_conservative_controller_failure_outcome(tmp_path):

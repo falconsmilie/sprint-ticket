@@ -210,7 +210,10 @@ def _run_implementation_stage(
     if baseline_record.head_sha != run_record.baseline_sha:
         raise ImplementationError("Run record and baseline HEAD do not match.")
 
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     ticket_text = _read_snapshotted_ticket(
         run_path / RUN_TICKET_FILE,
         run_ownership=run_ownership,
@@ -233,6 +236,7 @@ def _run_implementation_stage(
         agent_executor,
         clock=clock,
         run_ownership=run_ownership,
+        inspection_policy=run_record.resolved_policy.inspection,
     )
     evidence_problem = baseline_verification_evidence_problem(
         run_path,

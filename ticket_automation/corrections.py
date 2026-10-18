@@ -335,7 +335,10 @@ def _run_correction_stage(
         raise CorrectionError("Run record and baseline HEAD do not match.")
 
     correction_round = run_record.current_correction_round + 1
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     artifact_directory = attempt.artifact_directory
     artifact_layout = attempt_artifact_layout(
         run_path,
@@ -351,6 +354,7 @@ def _run_correction_stage(
         agent_executor,
         clock=clock,
         run_ownership=run_ownership,
+        inspection_policy=run_record.resolved_policy.inspection,
     )
     if run_record.current_correction_round >= run_record.max_correction_rounds:
         message = "Maximum corrective rounds exhausted; human intervention is required."

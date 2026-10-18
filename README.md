@@ -23,6 +23,10 @@ implementation_seconds = 7200
 review_seconds = 5400
 correction_seconds = 7200
 
+[inspection]
+timeout_seconds = 120
+command_timeout_seconds = 30
+
 [agents.assignments]
 implementation = "codex-cli"
 review = "codex-cli"
@@ -57,6 +61,15 @@ Agent deadlines are provider-neutral work budgets. Each key under
 120 minutes for implementation/correction and 90 minutes for review. These are
 separate from `verification.commands[*].timeout_seconds`, which bounds an
 individual deterministic command. Both policies are shown by `preflight`.
+
+Repository inspection has its own finite policy. `inspection.timeout_seconds`
+is one shared monotonic allowance for a coherent snapshot, preflight, lock
+identity lookup, report collection, or handoff check; it is not renewed for
+each file or Git command. `inspection.command_timeout_seconds` is the ceiling
+for one Git invocation and is reduced to the operation time remaining. Both
+values are positive integers, default to 120 and 30 seconds, and the command
+ceiling cannot exceed the operation allowance. They do not consume agent or
+verification work time. See [bounded repository inspection](docs/inspection.md).
 
 Verification output is streamed into owned per-command stdout/stderr artifacts.
 The four finite output limits are expressed in bytes, shown by `preflight`, and
@@ -164,6 +177,9 @@ enable outbound network access so implementation and correction can run
 dependency-resolving validation; read-only Codex calls do not enable it.
 The three resolved agent deadlines are also snapshotted, so local TOML edits
 affect new runs only and cannot extend or shorten a resumed invocation.
+The inspection policy is stored in the same immutable resolved policy. Resume
+loads it before resolving the target repository identity, so later local
+configuration edits cannot change a resumed run's inspection limits.
 
 ## Commands
 

@@ -1137,6 +1137,10 @@ def trusted_resolved_policy(repository_path: Path) -> dict[str, object]:
             "path": str(repository_path.resolve()),
             "protected_branches": ["main"],
         },
+        "inspection": {
+            "timeout_seconds": 120,
+            "command_timeout_seconds": 30,
+        },
         "tasks": {
             "implementation": {
                 "provider_id": "codex-cli",

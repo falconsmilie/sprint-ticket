@@ -14,6 +14,7 @@ from ...attempts import (
 from ...config import AppConfig
 from ...git import GitCommandError, GitRepository
 from ...git_safety import WorkspaceSnapshot
+from ...inspection import InspectionBudget, InspectionFailure
 from ...models import (
     PHASE_DEFINITIONS,
     AttemptStatus,
@@ -109,16 +110,22 @@ def resume_preflight_problem(
             "Configured verification_commands_fingerprint no longer matches the "
             "recorded baseline."
         )
-    repository = GitRepository(Path(run_record.target_repository_path))
-    if not repository.path.exists():
-        return f"Target repository no longer exists: {repository.path}"
+    budget = InspectionBudget(
+        "resume repository preflight",
+        run_record.resolved_policy.inspection,
+    )
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+        budget=budget,
+    )
     try:
         if not repository.is_repository():
             return f"Target path is no longer a Git repository: {repository.path}"
-    except OSError as error:
+    except (InspectionFailure, OSError) as error:
         return f"Could not inspect target repository: {error}"
     try:
-        snapshot = WorkspaceSnapshot.capture(repository)
+        snapshot = WorkspaceSnapshot.capture(repository, budget=budget)
     except (GitCommandError, OSError, RuntimeError, ValueError) as error:
         return f"Could not inspect current workspace for safe resume: {error}"
     if not snapshot.inspection_complete:
@@ -216,9 +223,14 @@ def _workspace_fingerprint_problem(
     *,
     description: str,
 ) -> str | None:
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     try:
         current = WorkspaceSnapshot.capture(repository)
+    except InspectionFailure as error:
+        return str(error)
     except (OSError, RuntimeError, ValueError) as error:
         return f"Could not inspect current workspace for safe resume: {error}"
     if not current.inspection_complete:

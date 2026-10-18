@@ -6,10 +6,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .inspection import (
+    InspectionBudget,
+    InspectionPolicy,
+    run_inspection_command,
+    run_inspection_worker,
+)
 from .process_output import (
     decode_human_output,
-    run_binary_command,
-    run_human_text_command,
 )
 
 _MUTATING_SUBCOMMANDS = frozenset(
@@ -44,18 +48,53 @@ class GitCommandResult:
 
 
 class GitRepository:
-    def __init__(self, path: Path | str):
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        policy: InspectionPolicy | None = None,
+        budget: InspectionBudget | None = None,
+    ):
         self.path = Path(path)
+        self.policy = InspectionPolicy() if policy is None else policy
+        self.budget = budget
+
+    def for_operation(self, operation: str, *, monotonic=None) -> GitRepository:
+        kwargs = {} if monotonic is None else {"monotonic": monotonic}
+        return GitRepository(
+            self.path,
+            policy=self.policy,
+            budget=InspectionBudget(operation, self.policy, **kwargs),
+        )
+
+    def _budget(self, step: str) -> InspectionBudget:
+        if self.budget is not None:
+            return self.budget
+        return InspectionBudget(f"git:{step}", self.policy)
 
     def is_repository(self) -> bool:
-        if not self.path.is_dir():
+        budget = self._budget("repository check")
+        if not run_inspection_worker(
+            _is_directory,
+            (self.path,),
+            budget=budget,
+            step="inspect repository directory",
+        ):
             return False
-        result = _git(self.path, ("rev-parse", "--is-inside-work-tree"), check=False)
+        result = _git(
+            self.path,
+            ("rev-parse", "--is-inside-work-tree"),
+            check=False,
+            budget=budget,
+        )
         return result.returncode == 0 and result.stdout.strip() == "true"
 
     def current_branch(self) -> str | None:
         result = _git(
-            self.path, ("symbolic-ref", "--quiet", "--short", "HEAD"), check=False
+            self.path,
+            ("symbolic-ref", "--quiet", "--short", "HEAD"),
+            check=False,
+            budget=self._budget("branch"),
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -64,7 +103,11 @@ class GitRepository:
         raise _command_error(result)
 
     def head_sha(self) -> str:
-        return _git(self.path, ("rev-parse", "--verify", "HEAD")).stdout.strip()
+        return _git(
+            self.path,
+            ("rev-parse", "--verify", "HEAD"),
+            budget=self._budget("HEAD"),
+        ).stdout.strip()
 
     def is_detached_head(self) -> bool:
         return self.current_branch() is None
@@ -81,6 +124,7 @@ class GitRepository:
             self.path,
             ("diff", "--quiet", "--no-ext-diff", "--no-textconv", "--"),
             check=False,
+            budget=self._budget("unstaged changes"),
         )
         if result.returncode == 0:
             return False
@@ -99,16 +143,22 @@ class GitRepository:
                 "--no-textconv",
                 "--",
             ),
+            budget=self._budget("unstaged paths"),
         )
 
     def untracked_files(self) -> tuple[str, ...]:
         return _git_path_list(
             self.path,
             ("ls-files", "-z", "--others", "--exclude-standard"),
+            budget=self._budget("untracked paths"),
         )
 
     def status_short(self) -> str:
-        return _git(self.path, ("status", "--short")).stdout
+        return _git(
+            self.path,
+            ("status", "--short"),
+            budget=self._budget("status"),
+        ).stdout
 
     def has_staged_files(self) -> bool:
         result = _git(
@@ -122,6 +172,7 @@ class GitRepository:
                 "--",
             ),
             check=False,
+            budget=self._budget("staged changes"),
         )
         if result.returncode == 0:
             return False
@@ -141,6 +192,7 @@ class GitRepository:
                 "--no-textconv",
                 "--",
             ),
+            budget=self._budget("staged paths"),
         )
 
     def staged_diff(self) -> bytes:
@@ -160,6 +212,7 @@ class GitRepository:
                 "HEAD",
                 "--",
             ),
+            budget=self._budget("staged diff"),
         )
 
     def tracked_diff(self) -> str:
@@ -175,6 +228,7 @@ class GitRepository:
                 "HEAD",
                 "--",
             ),
+            budget=self._budget("tracked diff"),
         ).stdout
 
     def changed_files(self, baseline_sha: str) -> tuple[str, ...]:
@@ -191,6 +245,7 @@ class GitRepository:
                 baseline,
                 "--",
             ),
+            budget=self._budget("changed paths"),
         )
 
     def diff(self, baseline_sha: str) -> bytes:
@@ -210,6 +265,7 @@ class GitRepository:
                 baseline,
                 "--",
             ),
+            budget=self._budget("diff"),
         )
 
     def diff_stats(self, baseline_sha: str) -> str:
@@ -225,28 +281,45 @@ class GitRepository:
                 baseline,
                 "--",
             ),
+            budget=self._budget("diff statistics"),
         ).stdout
 
 
 def _git(
-    repo_path: Path, args: Iterable[str], *, check: bool = True
+    repo_path: Path,
+    args: Iterable[str],
+    *,
+    check: bool = True,
+    budget: InspectionBudget,
 ) -> GitCommandResult:
     command = _git_command(args)
-    completed = run_human_text_command(command, cwd=repo_path)
+    completed_binary = run_inspection_command(
+        command,
+        cwd=repo_path,
+        budget=budget,
+        step="git " + " ".join(command[1:]),
+    )
     result = GitCommandResult(
         argv=command,
-        returncode=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
+        returncode=completed_binary.returncode,
+        stdout=decode_human_output(completed_binary.stdout),
+        stderr=decode_human_output(completed_binary.stderr),
     )
     if check and result.returncode != 0:
         raise _command_error(result)
     return result
 
 
-def _git_bytes(repo_path: Path, args: Iterable[str]) -> bytes:
+def _git_bytes(
+    repo_path: Path, args: Iterable[str], *, budget: InspectionBudget
+) -> bytes:
     command = _git_command(args)
-    completed = run_binary_command(command, cwd=repo_path)
+    completed = run_inspection_command(
+        command,
+        cwd=repo_path,
+        budget=budget,
+        step="git " + " ".join(command[1:]),
+    )
     if completed.returncode != 0:
         raise _command_error(
             GitCommandResult(
@@ -259,9 +332,16 @@ def _git_bytes(repo_path: Path, args: Iterable[str]) -> bytes:
     return completed.stdout
 
 
-def _git_path_list(repo_path: Path, args: Iterable[str]) -> tuple[str, ...]:
+def _git_path_list(
+    repo_path: Path, args: Iterable[str], *, budget: InspectionBudget
+) -> tuple[str, ...]:
     command = _git_command(args)
-    completed = run_binary_command(command, cwd=repo_path)
+    completed = run_inspection_command(
+        command,
+        cwd=repo_path,
+        budget=budget,
+        step="git " + " ".join(command[1:]),
+    )
     if completed.returncode != 0:
         raise _command_error(
             GitCommandResult(
@@ -291,6 +371,10 @@ def _command_error(result: GitCommandResult) -> GitCommandError:
     return GitCommandError(
         f"{command} failed with exit code {result.returncode}: {message}"
     )
+
+
+def _is_directory(path: Path) -> bool:
+    return path.is_dir()
 
 
 def _split_nul_paths(output: bytes) -> tuple[str, ...]:

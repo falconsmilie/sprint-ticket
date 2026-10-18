@@ -46,6 +46,7 @@ from .git_safety import (
     WorkspaceSnapshot,
     workspace_safety_changes,
 )
+from .inspection import InspectionFailure
 from .models import (
     ATTEMPT_RESULT_ARTIFACT_NAME,
     AttemptPhase,
@@ -162,8 +163,13 @@ def run_review_stage(
         )
     try:
         before = WorkspaceSnapshot.capture(
-            GitRepository(Path(run_record.target_repository_path))
+            GitRepository(
+                Path(run_record.target_repository_path),
+                policy=run_record.resolved_policy.inspection,
+            )
         ).fingerprint
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError):
         before = None
     owned_attempt = start_attempt(
@@ -246,11 +252,16 @@ def _run_review_stage(
     if baseline_record.head_sha != run_record.baseline_sha:
         raise ReviewError("Run record and baseline HEAD do not match.")
 
-    repository = GitRepository(Path(run_record.target_repository_path))
+    repository = GitRepository(
+        Path(run_record.target_repository_path),
+        policy=run_record.resolved_policy.inspection,
+    )
     try:
         repository_snapshot = WorkspaceSnapshot.capture(repository)
         before_workspace_fingerprint = repository_snapshot.fingerprint
         snapshot_error: ReviewSafetyViolation | None = None
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         repository_snapshot = None
         before_workspace_fingerprint = None
@@ -572,8 +583,13 @@ def _finish(
     after_fingerprint: str | None = None
     try:
         after_fingerprint = WorkspaceSnapshot.capture(
-            GitRepository(Path(run_record.target_repository_path))
+            GitRepository(
+                Path(run_record.target_repository_path),
+                policy=run_record.resolved_policy.inspection,
+            )
         ).fingerprint
+    except InspectionFailure:
+        raise
     except (OSError, RuntimeError, ValueError):
         pass
     process_started = (

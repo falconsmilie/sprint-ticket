@@ -51,6 +51,7 @@ from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
 from ticket_automation.implementation import run_implementation_stage
 from ticket_automation.infrastructure.final_patch import FileSystemFinalPatchCapture
+from ticket_automation.inspection import InspectionFailure
 from ticket_automation.models import AttemptPhase, StopCategory, WorkflowState
 from ticket_automation.presentation.reporting import (
     collect_report_context,
@@ -1040,9 +1041,9 @@ def test_final_handoff_stops_before_reading_a_replaced_bound_run(
     moved_run = tmp_path / "original-handoff-run"
     replacement_created = False
 
-    def replace_run_after_workspace_capture(repository):
+    def replace_run_after_workspace_capture(repository, *, budget=None, policy=None):
         nonlocal replacement_created
-        snapshot = original_capture(repository)
+        snapshot = original_capture(repository, budget=budget, policy=policy)
         if not replacement_created:
             reporting.run_dir.rename(moved_run)
             shutil.copytree(moved_run, reporting.run_dir)
@@ -1238,9 +1239,11 @@ def test_final_handoff_rejects_run_replacement_during_final_workspace_capture(
             patch_was_captured = True
             return reference
 
-    def replace_run_after_final_workspace_capture(repository):
+    def replace_run_after_final_workspace_capture(
+        repository, *, budget=None, policy=None
+    ):
         nonlocal run_was_replaced
-        snapshot = original_capture(repository)
+        snapshot = original_capture(repository, budget=budget, policy=policy)
         if patch_was_captured and not run_was_replaced:
             reporting.run_dir.rename(moved_run)
             shutil.copytree(moved_run, reporting.run_dir)
@@ -1868,7 +1871,7 @@ def test_final_handoff_rejects_autocrlf_equivalent_physical_change_after_capture
     assert "Workspace changed while" in result.run_record.terminal_reason
 
 
-def test_final_handoff_rejects_post_capture_inspection_failure(
+def test_final_handoff_timeout_uses_minimal_persisted_report(
     tmp_path,
     monkeypatch,
 ):
@@ -1889,10 +1892,16 @@ def test_final_handoff_rejects_post_capture_inspection_failure(
             patch_was_captured = True
             return reference
 
-    def fail_after_patch(repository):
+    def fail_after_patch(repository, *, budget=None, policy=None):
         if patch_was_captured:
-            raise OSError("workspace inspection unavailable")
-        return original_capture(repository)
+            raise InspectionFailure(
+                operation="final handoff inspection",
+                step="final workspace snapshot",
+                limit_seconds=1,
+                elapsed_seconds=1,
+                reason="the shared operation deadline was reached",
+            )
+        return original_capture(repository, budget=budget, policy=policy)
 
     monkeypatch.setattr(
         WorkspaceSnapshot,
@@ -1916,10 +1925,13 @@ def test_final_handoff_rejects_post_capture_inspection_failure(
     assert patch_was_captured
     assert result.run_record.state is WorkflowState.HUMAN_REQUIRED
     assert result.run_record.stop_reason is not None
-    assert result.run_record.stop_reason.category is StopCategory.SAFETY_VIOLATION
+    assert result.run_record.stop_reason.category is StopCategory.REPOSITORY_UNCERTAIN
     assert "Could not capture the final handoff patch safely" in (
         result.run_record.terminal_reason
     )
+    assert (result.run_dir / "final.patch").is_file()
+    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Current repository state: unknown (inspection incomplete)" in report
 
 
 def test_final_handoff_accepts_current_matching_evidence(tmp_path, monkeypatch):

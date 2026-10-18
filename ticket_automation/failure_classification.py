@@ -46,10 +46,11 @@ def classify_unexpected_controller_failure(
     run_record: RunRecord,
     *,
     message: str,
+    repository_uncertain: bool = False,
 ) -> TerminalStop:
     """Route outer exceptions through the same writable evidence rule."""
 
-    if run_record.state in {
+    if repository_uncertain or run_record.state in {
         WorkflowState.IMPLEMENTING,
         WorkflowState.CORRECTING,
     }:

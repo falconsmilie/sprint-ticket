@@ -63,6 +63,31 @@ def test_application_and_provider_defaults_work_without_example_file(tmp_path):
         config.verification.output.review_summary_max_bytes
         == DEFAULT_REVIEW_SUMMARY_MAX_BYTES
     )
+    assert config.inspection.timeout_seconds == 120
+    assert config.inspection.command_timeout_seconds == 30
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "30", 1.5, None])
+def test_inspection_limits_require_positive_integers(value, tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
+    raw["inspection"] = {"timeout_seconds": value}
+
+    with pytest.raises(ConfigError, match="inspection.timeout_seconds"):
+        parse_config(raw, configuration_directory=Path.cwd())
+
+
+def test_inspection_rejects_unknown_fields_and_larger_command_ceiling(tmp_path):
+    raw = base_raw_config(tmp_path / "repository")
+    raw["inspection"] = {"unlimited": True}
+    with pytest.raises(ConfigError, match="Unknown inspection field.*unlimited"):
+        parse_config(raw, configuration_directory=Path.cwd())
+
+    raw["inspection"] = {
+        "timeout_seconds": 10,
+        "command_timeout_seconds": 11,
+    }
+    with pytest.raises(ConfigError, match="must not exceed"):
+        parse_config(raw, configuration_directory=Path.cwd())
 
 
 @pytest.mark.parametrize("value", [0, -1, True, "1024", 1.5, None])

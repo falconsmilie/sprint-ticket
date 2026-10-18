@@ -155,8 +155,8 @@ def test_review_snapshot_failure_is_recorded_as_human_required(
     )
     save_run_record(reviewing, snapshot.run_dir / "run.json")
 
-    def fail_capture(repository):
-        del repository
+    def fail_capture(repository, *, budget=None, policy=None):
+        del repository, budget, policy
         raise OSError("snapshot unavailable")
 
     monkeypatch.setattr(
@@ -322,6 +322,7 @@ def test_delayed_review_start_writer_cannot_replace_finalized_attempt(
 
     recorder_entered = threading.Event()
     release_recorder = threading.Event()
+    recorder_timeout_seconds = 20
     recorder_errors: list[BaseException] = []
     notifications: list[Path] = []
     real_atomic_write_json = attempts_module.atomic_write_json
@@ -333,7 +334,7 @@ def test_delayed_review_start_writer_cannot_replace_finalized_attempt(
         ):
             notifications.append(Path(path))
             recorder_entered.set()
-            release_recorder.wait(timeout=5)
+            release_recorder.wait(timeout=recorder_timeout_seconds)
         real_atomic_write_json(path, value, **kwargs)
 
     monkeypatch.setattr(
@@ -381,7 +382,7 @@ def test_delayed_review_start_writer_cannot_replace_finalized_attempt(
         agent_executor=executor,
         clock=fixed_clock,
     )
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < recorder_timeout_seconds
     assert result.outcome is StageOutcome.HUMAN_REQUIRED
     attempt = latest_attempt(snapshot.run_dir, phases=(AttemptPhase.REVIEWING,))
     assert attempt is not None

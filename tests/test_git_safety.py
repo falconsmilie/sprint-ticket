@@ -20,6 +20,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _inline_inspection_worker(function, args, **kwargs):
+    del kwargs
+    return function(*args)
+
+
 def test_identical_workspace_has_deterministic_fingerprint(tmp_path):
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
 
@@ -114,6 +119,9 @@ def test_untracked_executable_mode_change_changes_fingerprint(
 ):
     """Exercise POSIX mode semantics through a controlled filesystem seam."""
 
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     monkeypatch.setattr(git_safety_module, "_WINDOWS_STAT_MODES", False)
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     untracked = repository.path / "script.sh"
@@ -289,6 +297,9 @@ def test_untracked_fifo_is_rejected_before_open(tmp_path):
 
 
 def test_untracked_special_entry_is_rejected_through_capture(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     entry = repository.path / "special-entry"
     entry.write_bytes(b"content")
@@ -318,6 +329,9 @@ def test_untracked_special_entry_is_rejected_through_capture(monkeypatch, tmp_pa
 
 
 def test_untracked_reparse_entry_is_rejected_through_capture(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     entry = repository.path / "reparse-entry"
     entry.write_bytes(b"content")
@@ -350,6 +364,9 @@ def test_untracked_reparse_entry_is_rejected_through_capture(monkeypatch, tmp_pa
 
 
 def test_regular_file_replacement_during_open_is_rejected(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     entry = repository.path / "entry.txt"
     replacement = tmp_path / "replacement.txt"
@@ -357,11 +374,11 @@ def test_regular_file_replacement_during_open_is_rejected(monkeypatch, tmp_path)
     replacement.write_text("same content\n", encoding="utf-8")
     original_open = os.open
 
-    def replacing_open(path, flags):
+    def replacing_open(path, flags, *args):
         if path == entry:
             entry.unlink()
             replacement.replace(entry)
-        return original_open(path, flags)
+        return original_open(path, flags, *args)
 
     monkeypatch.setattr(os, "open", replacing_open)
 
@@ -381,6 +398,9 @@ def test_regular_file_replacement_while_reading_is_rejected(
     tmp_path,
     replacement_timing,
 ):
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     entry = repository.path / "entry.txt"
     entry.write_text("same content\n", encoding="utf-8")
@@ -402,9 +422,9 @@ def test_regular_file_replacement_while_reading_is_rejected(
     def is_entry_path(path):
         return os.path.normcase(os.path.abspath(path)) == entry_path
 
-    def controlled_open(path, flags):
+    def controlled_open(path, flags, *args):
         nonlocal entry_descriptor
-        descriptor = original_open(path, flags)
+        descriptor = original_open(path, flags, *args)
         if is_entry_path(path):
             entry_descriptor = descriptor
         return descriptor
@@ -599,6 +619,9 @@ def test_untracked_content_read_failure_marks_snapshot_incomplete(
     monkeypatch,
     tmp_path,
 ):
+    monkeypatch.setattr(
+        git_safety_module, "run_inspection_worker", _inline_inspection_worker
+    )
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     repository.path.joinpath("untracked.txt").write_text("content\n", encoding="utf-8")
 
@@ -626,7 +649,7 @@ def test_environment_inspection_error_marks_snapshot_incomplete(
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     monkeypatch.setattr(
         "ticket_automation.git_safety.capture_workspace_environment_snapshot",
-        lambda path: WorkspaceEnvironmentSnapshot(
+        lambda path, *, budget=None: WorkspaceEnvironmentSnapshot(
             repository_path=path,
             environments=(),
             inspection_errors=("denied environment directory",),

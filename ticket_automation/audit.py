@@ -10,10 +10,15 @@ from os import devnull
 from pathlib import Path
 
 from .git import GitCommandError, GitRepository
+from .inspection import (
+    InspectionBudget,
+    InspectionPolicy,
+    run_inspection_command,
+    run_inspection_worker,
+)
 from .process_output import (
     BinaryProcessResult,
     decode_human_output,
-    run_binary_command,
 )
 
 _REGULAR_MODE = "100644"
@@ -70,51 +75,76 @@ class _AttributeSource:
     path: str | None = None
 
 
+class _InspectionEnvironment(dict[str, str]):
+    def __init__(self, values: Mapping[str, str], budget: InspectionBudget):
+        super().__init__(values)
+        self.budget = budget
+
+
+def _inspection_budget(
+    repository: GitRepository,
+    operation: str,
+    budget: InspectionBudget | None,
+) -> InspectionBudget:
+    return budget or repository.budget or InspectionBudget(operation, repository.policy)
+
+
 def diff_including_untracked(
     repository: GitRepository,
     baseline_sha: str,
+    *,
+    budget: InspectionBudget | None = None,
 ) -> bytes:
     """Return a replayable patch without decoding or normalising its bytes."""
 
+    budget = _inspection_budget(repository, "final patch capture", budget)
+    repository = GitRepository(repository.path, policy=repository.policy, budget=budget)
     untracked = repository.untracked_files()
     with tempfile.TemporaryDirectory(prefix="ticket-automation-final-patch-") as root:
         scratch = Path(root)
-        environment = _temporary_git_environment(repository.path, scratch)
-        baseline = _baseline_entries(repository.path, baseline_sha)
-        tracked = _tracked_entries(repository.path)
+        environment = _temporary_git_environment(
+            repository.path, scratch, budget=budget
+        )
+        baseline = _baseline_entries(repository.path, baseline_sha, budget=budget)
+        tracked = _tracked_entries(repository.path, budget=budget)
         desired = _physical_tracked_entries(
             repository.path,
             baseline,
             tracked,
             untracked_paths=untracked,
             environment=environment,
+            budget=budget,
         )
         changed_regular_paths = _changed_regular_paths(baseline, desired)
         untracked_regular_paths = _untracked_regular_paths(
             repository.path,
             untracked,
+            budget=budget,
         )
         _prepare_baseline_index(
             repository.path,
             baseline_sha,
             environment=environment,
+            budget=budget,
         )
         _reject_content_transformations(
             repository.path,
             (*changed_regular_paths, *untracked_regular_paths),
             baseline_sha=baseline_sha,
             baseline_environment=environment,
+            budget=budget,
         )
         tracked_patch = _tracked_patch(
             repository.path,
             baseline_sha,
             desired,
             environment=environment,
+            budget=budget,
         )
 
     sections = [tracked_patch]
     sections.extend(
-        git_no_index_diff(repository.path, path)
+        git_no_index_diff(repository.path, path, budget=budget)
         for path in untracked
         if path not in desired
     )
@@ -124,54 +154,75 @@ def diff_including_untracked(
 def physical_tracked_diff(
     repository: GitRepository,
     baseline_sha: str,
+    *,
+    budget: InspectionBudget | None = None,
 ) -> bytes:
     """Return a raw-byte tracked diff for workspace identity checks."""
 
+    budget = _inspection_budget(repository, "physical tracked diff", budget)
+    repository = GitRepository(repository.path, policy=repository.policy, budget=budget)
     with tempfile.TemporaryDirectory(
         prefix="ticket-automation-workspace-diff-"
     ) as root:
-        environment = _temporary_git_environment(repository.path, Path(root))
-        baseline = _baseline_entries(repository.path, baseline_sha)
+        environment = _temporary_git_environment(
+            repository.path, Path(root), budget=budget
+        )
+        baseline = _baseline_entries(repository.path, baseline_sha, budget=budget)
         untracked = repository.untracked_files()
         desired = _physical_tracked_entries(
             repository.path,
             baseline,
-            _tracked_entries(repository.path),
+            _tracked_entries(repository.path, budget=budget),
             untracked_paths=untracked,
             environment=environment,
+            budget=budget,
         )
         return _tracked_patch(
             repository.path,
             baseline_sha,
             desired,
             environment=environment,
+            budget=budget,
         )
 
 
 def diff_stats_including_untracked(
     repository: GitRepository,
     baseline_sha: str,
+    *,
+    budget: InspectionBudget | None = None,
 ) -> str:
+    budget = _inspection_budget(repository, "diff statistics", budget)
+    repository = GitRepository(repository.path, policy=repository.policy, budget=budget)
     parts = [repository.diff_stats(baseline_sha).rstrip()]
     for file_path in repository.untracked_files():
-        parts.append(_git_no_index_stats(repository.path, file_path).rstrip())
+        parts.append(
+            _git_no_index_stats(repository.path, file_path, budget=budget).rstrip()
+        )
     return _join_text_sections(parts)
 
 
 def changed_files_including_untracked(
     repository: GitRepository,
     baseline_sha: str,
+    *,
+    budget: InspectionBudget | None = None,
 ) -> tuple[str, ...]:
+    budget = _inspection_budget(repository, "changed-file inspection", budget)
+    repository = GitRepository(repository.path, policy=repository.policy, budget=budget)
     untracked = repository.untracked_files()
     with tempfile.TemporaryDirectory(prefix="ticket-automation-final-patch-") as root:
-        environment = _temporary_git_environment(repository.path, Path(root))
-        baseline = _baseline_entries(repository.path, baseline_sha)
+        environment = _temporary_git_environment(
+            repository.path, Path(root), budget=budget
+        )
+        baseline = _baseline_entries(repository.path, baseline_sha, budget=budget)
         desired = _physical_tracked_entries(
             repository.path,
             baseline,
-            _tracked_entries(repository.path),
+            _tracked_entries(repository.path, budget=budget),
             untracked_paths=untracked,
             environment=environment,
+            budget=budget,
         )
     tracked_changes = (
         path
@@ -181,17 +232,37 @@ def changed_files_including_untracked(
     return _unique((*tracked_changes, *untracked))
 
 
-def git_no_index_diff(repo_path: Path, file_path: str) -> bytes:
-    _reject_current_content_transformations(repo_path, (file_path,))
-    return _git_no_index(repo_path, file_path, stats=False)
+def git_no_index_diff(
+    repo_path: Path,
+    file_path: str,
+    *,
+    budget: InspectionBudget | None = None,
+) -> bytes:
+    budget = budget or InspectionBudget("untracked patch capture", InspectionPolicy())
+    _reject_current_content_transformations(repo_path, (file_path,), budget=budget)
+    return _git_no_index(repo_path, file_path, stats=False, budget=budget)
 
 
-def _git_no_index_stats(repo_path: Path, file_path: str) -> str:
-    return decode_human_output(_git_no_index(repo_path, file_path, stats=True))
+def _git_no_index_stats(
+    repo_path: Path,
+    file_path: str,
+    *,
+    budget: InspectionBudget | None = None,
+) -> str:
+    budget = budget or InspectionBudget("untracked diff statistics", InspectionPolicy())
+    return decode_human_output(
+        _git_no_index(repo_path, file_path, stats=True, budget=budget)
+    )
 
 
-def _git_no_index(repo_path: Path, file_path: str, *, stats: bool) -> bytes:
-    captured = _require_supported_untracked_entry(repo_path, file_path)
+def _git_no_index(
+    repo_path: Path,
+    file_path: str,
+    *,
+    stats: bool,
+    budget: InspectionBudget,
+) -> bytes:
+    captured = _require_supported_untracked_entry(repo_path, file_path, budget=budget)
     null_candidates = (
         ("/dev/null",) if devnull == "/dev/null" else ("/dev/null", devnull)
     )
@@ -217,9 +288,14 @@ def _git_no_index(repo_path: Path, file_path: str, *, stats: bool) -> bytes:
         if stats:
             command.append("--stat")
         command.extend(("--", null_path, file_path))
-        result = run_binary_command(command, cwd=repo_path)
+        result = run_inspection_command(
+            command,
+            cwd=repo_path,
+            budget=budget,
+            step=f"git diff --no-index {file_path}",
+        )
         if captured is not None:
-            _require_captured_entry_unchanged(file_path, captured)
+            _require_captured_entry_unchanged(file_path, captured, budget=budget)
         if result.returncode == 1 and _valid_no_index_difference(result, stats=stats):
             return result.stdout
         if result.returncode == 0 and not result.stdout and not result.stderr:
@@ -245,16 +321,26 @@ def _valid_no_index_difference(
     )
 
 
-def _temporary_git_environment(repo_path: Path, scratch: Path) -> dict[str, str]:
+def _temporary_git_environment(
+    repo_path: Path,
+    scratch: Path,
+    *,
+    budget: InspectionBudget,
+) -> _InspectionEnvironment:
     common_dir_result = _run_git(
         repo_path,
         ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+        budget=budget,
     )
     common_dir_text = os.fsdecode(common_dir_result.stdout)
     if not common_dir_text.endswith("\n"):
         raise GitCommandError("Git common-directory output was not line terminated.")
     common_dir = Path(common_dir_text[:-1].removesuffix("\r"))
-    object_format_result = _run_git(repo_path, ("rev-parse", "--show-object-format"))
+    object_format_result = _run_git(
+        repo_path,
+        ("rev-parse", "--show-object-format"),
+        budget=budget,
+    )
     try:
         object_format = object_format_result.stdout.decode("ascii").strip()
     except UnicodeDecodeError as error:
@@ -268,7 +354,7 @@ def _temporary_git_environment(repo_path: Path, scratch: Path) -> dict[str, str]
     xdg_config.mkdir()
     template_directory = scratch / "templates"
     template_directory.mkdir()
-    environment = os.environ.copy()
+    environment = _InspectionEnvironment(os.environ, budget)
     for name in (
         "GIT_ATTR_SOURCE",
         "GIT_COMMON_DIR",
@@ -305,7 +391,8 @@ def _temporary_git_environment(repo_path: Path, scratch: Path) -> dict[str, str]
     environment["GIT_DIR"] = str(metadata_directory)
     environment["GIT_INDEX_FILE"] = str(scratch / "index")
     environment["GIT_OBJECT_DIRECTORY"] = str(object_directory)
-    environment["GIT_WORK_TREE"] = str(repo_path.resolve(strict=False))
+    # The owning inspection resolved this path under its supervised budget.
+    environment["GIT_WORK_TREE"] = str(repo_path)
     alternates = [str(common_dir / "objects")]
     inherited_alternates = environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
     if inherited_alternates:
@@ -319,11 +406,13 @@ def _baseline_entries(
     baseline_sha: str,
     *,
     environment: Mapping[str, str] | None = None,
+    budget: InspectionBudget | None = None,
 ) -> dict[str, _IndexEntry]:
     result = _run_git(
         repo_path,
         ("ls-tree", "-r", "-z", "--full-tree", baseline_sha, "--"),
         environment=environment,
+        budget=budget,
     )
     entries: dict[str, _IndexEntry] = {}
     for item in _nul_items(result.stdout, description="baseline tree"):
@@ -347,11 +436,13 @@ def _tracked_entries(
     repo_path: Path,
     *,
     environment: Mapping[str, str] | None = None,
+    budget: InspectionBudget | None = None,
 ) -> dict[str, _IndexEntry]:
     result = _run_git(
         repo_path,
         ("ls-files", "--stage", "-v", "-z", "--"),
         environment=environment,
+        budget=budget,
     )
     entries: dict[str, _IndexEntry] = {}
     for item in _nul_items(result.stdout, description="tracked index"):
@@ -395,12 +486,13 @@ def _physical_tracked_entries(
     *,
     untracked_paths: Iterable[str],
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> dict[str, _IndexEntry]:
     desired: dict[str, _IndexEntry] = {}
     replacement_ancestors: set[str] = set()
     symlink_placeholders = any(
         entry.mode == _SYMLINK_MODE for entry in tracked.values()
-    ) and _uses_symlink_placeholders(repo_path)
+    ) and _uses_symlink_placeholders(repo_path, budget=budget)
     baseline_gitlinks = {
         path: entry for path, entry in baseline.items() if entry.mode == _GITLINK_MODE
     }
@@ -418,7 +510,9 @@ def _physical_tracked_entries(
         baseline_entry = baseline.get(path)
         if entry.mode == _GITLINK_MODE:
             assert baseline_entry is not None
-            if baseline_entry != entry or _gitlink_has_changes(repo_path, path):
+            if baseline_entry != entry or _gitlink_has_changes(
+                repo_path, path, budget=budget
+            ):
                 raise GitCommandError(
                     f"Cannot capture changed gitlink/submodule entry {path!r}; "
                     "gitlinks are unsupported by final.patch."
@@ -430,43 +524,39 @@ def _physical_tracked_entries(
                 f"Cannot capture tracked entry {path!r} with unsupported Git mode "
                 f"{entry.mode}."
             )
-        inspection = _inspect_repository_path(repo_path, path)
-        if inspection.blocking_ancestor is not None:
-            if inspection.blocking_kind == "missing":
-                if entry.skip_worktree:
-                    desired[path] = entry
-            else:
-                replacement_ancestors.add(inspection.blocking_ancestor)
-            continue
-        physical = inspection.physical_path
-        try:
-            details = physical.lstat()
-        except FileNotFoundError:
-            if entry.skip_worktree:
-                desired[path] = entry
-            continue
-        if _is_reparse_point(details) and not stat.S_ISLNK(details.st_mode):
-            raise GitCommandError(
-                f"Cannot capture {path!r}: reparse points other than symbolic "
-                "links are unsupported."
-            )
-        if stat.S_ISDIR(details.st_mode) and not stat.S_ISLNK(details.st_mode):
-            continue
-        mode, content = _read_supported_entry(
-            physical,
-            display_path=path,
-            tracked_mode=entry.mode,
-            symlink_placeholder=(entry.mode == _SYMLINK_MODE and symlink_placeholders),
+        kind, detail, captured = run_inspection_worker(
+            _capture_tracked_entry_local,
+            (
+                repo_path,
+                path,
+                entry.mode,
+                entry.skip_worktree,
+                entry.mode == _SYMLINK_MODE and symlink_placeholders,
+                budget,
+            ),
+            budget=budget,
+            step=f"capture tracked repository entry {path}",
         )
-        _require_unchanged_ancestors(path, inspection.ancestor_states)
+        if kind == "preserve":
+            desired[path] = entry
+            continue
+        if kind == "replacement":
+            assert detail is not None
+            replacement_ancestors.add(detail)
+            continue
+        if kind in {"missing", "directory"}:
+            continue
+        assert kind == "content" and captured is not None
+        mode, content = captured
         object_id = _hash_blob(repo_path, content, environment=environment)
         desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
 
     for path in sorted(replacement_ancestors & set(untracked_paths)):
-        mode, content = _read_repository_entry(
-            repo_path,
-            path,
-            tracked_mode=None,
+        mode, content = run_inspection_worker(
+            _read_repository_entry_local,
+            (repo_path, path, None, budget),
+            budget=budget,
+            step=f"capture replacement repository entry {path}",
         )
         object_id = _hash_blob(repo_path, content, environment=environment)
         desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
@@ -476,6 +566,8 @@ def _physical_tracked_entries(
 def _inspect_repository_path(
     repo_path: Path,
     path: str,
+    *,
+    budget: InspectionBudget,
 ) -> _RepositoryPathInspection:
     relative = Path(path)
     if (
@@ -489,6 +581,7 @@ def _inspect_repository_path(
     ancestor_states: list[tuple[Path, os.stat_result]] = []
     candidate = repo_path
     for index, component in enumerate(relative.parts[:-1]):
+        budget.check(f"inspect repository path {path}")
         candidate /= component
         ancestor_path = Path(*relative.parts[: index + 1]).as_posix()
         try:
@@ -525,6 +618,7 @@ def _inspect_repository_path(
                 blocking_kind="regular file",
             )
         ancestor_states.append((candidate, details))
+        budget.confirm_before_deadline(f"inspect repository path {path}")
 
     return _RepositoryPathInspection(
         physical_path=repo_path / relative,
@@ -535,9 +629,13 @@ def _inspect_repository_path(
 def _require_unchanged_ancestors(
     display_path: str,
     ancestor_states: tuple[tuple[Path, os.stat_result], ...],
+    *,
+    budget: InspectionBudget,
 ) -> None:
     for ancestor, initial in ancestor_states:
+        budget.check(f"recheck repository path {display_path}")
         current = ancestor.lstat()
+        budget.confirm_before_deadline(f"recheck repository path {display_path}")
         if (
             _is_reparse_point(current)
             or not stat.S_ISDIR(current.st_mode)
@@ -554,11 +652,13 @@ def _read_repository_entry(
     path: str,
     *,
     tracked_mode: str | None,
+    budget: InspectionBudget,
 ) -> tuple[str, bytes]:
-    captured = _capture_repository_entry(
-        repo_path,
-        path,
-        tracked_mode=tracked_mode,
+    captured = run_inspection_worker(
+        _capture_repository_entry_local,
+        (repo_path, path, tracked_mode, budget),
+        budget=budget,
+        step=f"capture repository entry {path}",
     )
     return captured.mode, captured.content
 
@@ -568,8 +668,23 @@ def _capture_repository_entry(
     path: str,
     *,
     tracked_mode: str | None,
+    budget: InspectionBudget,
 ) -> _CapturedRepositoryEntry:
-    inspection = _inspect_repository_path(repo_path, path)
+    return run_inspection_worker(
+        _capture_repository_entry_local,
+        (repo_path, path, tracked_mode, budget),
+        budget=budget,
+        step=f"capture repository entry {path}",
+    )
+
+
+def _capture_repository_entry_local(
+    repo_path: Path,
+    path: str,
+    tracked_mode: str | None,
+    budget: InspectionBudget,
+) -> _CapturedRepositoryEntry:
+    inspection = _inspect_repository_path(repo_path, path, budget=budget)
     if inspection.blocking_ancestor is not None:
         raise GitCommandError(
             f"Cannot capture {path!r}: repository-relative parent "
@@ -577,15 +692,17 @@ def _capture_repository_entry(
             f"{inspection.blocking_kind}; refusing to follow it."
         )
     initial = inspection.physical_path.lstat()
-    mode, content = _read_supported_entry(
+    mode, content = _read_supported_entry_local(
         inspection.physical_path,
-        display_path=path,
-        tracked_mode=tracked_mode,
+        path,
+        tracked_mode,
+        False,
+        budget,
     )
     final = inspection.physical_path.lstat()
     if not _same_entry_state(initial, final):
         raise OSError(f"Repository entry {path!r} changed while it was captured.")
-    _require_unchanged_ancestors(path, inspection.ancestor_states)
+    _require_unchanged_ancestors(path, inspection.ancestor_states, budget=budget)
     return _CapturedRepositoryEntry(
         repository_path=repo_path,
         physical_path=inspection.physical_path,
@@ -596,7 +713,55 @@ def _capture_repository_entry(
     )
 
 
-def _gitlink_has_changes(repo_path: Path, path: str) -> bool:
+def _read_repository_entry_local(
+    repo_path: Path,
+    path: str,
+    tracked_mode: str | None,
+    budget: InspectionBudget,
+) -> tuple[str, bytes]:
+    captured = _capture_repository_entry_local(repo_path, path, tracked_mode, budget)
+    return captured.mode, captured.content
+
+
+def _capture_tracked_entry_local(
+    repo_path: Path,
+    path: str,
+    tracked_mode: str,
+    skip_worktree: bool,
+    symlink_placeholder: bool,
+    budget: InspectionBudget,
+) -> tuple[str, str | None, tuple[str, bytes] | None]:
+    inspection = _inspect_repository_path(repo_path, path, budget=budget)
+    if inspection.blocking_ancestor is not None:
+        if inspection.blocking_kind == "missing":
+            return ("preserve" if skip_worktree else "missing"), None, None
+        return "replacement", inspection.blocking_ancestor, None
+    physical = inspection.physical_path
+    try:
+        details = physical.lstat()
+    except FileNotFoundError:
+        return ("preserve" if skip_worktree else "missing"), None, None
+    if _is_reparse_point(details) and not stat.S_ISLNK(details.st_mode):
+        raise GitCommandError(
+            f"Cannot capture {path!r}: reparse points other than symbolic links "
+            "are unsupported."
+        )
+    if stat.S_ISDIR(details.st_mode) and not stat.S_ISLNK(details.st_mode):
+        return "directory", None, None
+    mode, content = _read_supported_entry_local(
+        physical,
+        path,
+        tracked_mode,
+        symlink_placeholder,
+        budget,
+    )
+    _require_unchanged_ancestors(path, inspection.ancestor_states, budget=budget)
+    return "content", None, (mode, content)
+
+
+def _gitlink_has_changes(
+    repo_path: Path, path: str, *, budget: InspectionBudget
+) -> bool:
     result = _run_git(
         repo_path,
         (
@@ -609,15 +774,17 @@ def _gitlink_has_changes(repo_path: Path, path: str) -> bool:
             path,
         ),
         accepted_returncodes=(0, 1),
+        budget=budget,
     )
     return result.returncode == 1
 
 
-def _uses_symlink_placeholders(repo_path: Path) -> bool:
+def _uses_symlink_placeholders(repo_path: Path, *, budget: InspectionBudget) -> bool:
     result = _run_git(
         repo_path,
         ("config", "--type=bool", "--get", "core.symlinks"),
         accepted_returncodes=(0, 1),
+        budget=budget,
     )
     if result.returncode == 1:
         return os.name == "nt"
@@ -629,18 +796,23 @@ def _uses_symlink_placeholders(repo_path: Path) -> bool:
     raise GitCommandError("Git returned an invalid core.symlinks boolean value.")
 
 
-def _read_supported_entry(
+def _read_supported_entry_local(
     physical_path: Path,
-    *,
     display_path: str,
     tracked_mode: str | None,
-    symlink_placeholder: bool = False,
+    symlink_placeholder: bool,
+    budget: InspectionBudget,
 ) -> tuple[str, bytes]:
+    step = f"read repository entry {display_path}"
+    budget.check(step)
     initial = physical_path.lstat()
+    budget.confirm_before_deadline(step)
     if stat.S_ISLNK(initial.st_mode):
+        budget.check(step)
         target = os.readlink(physical_path)
         content = target if isinstance(target, bytes) else os.fsencode(target)
         final = physical_path.lstat()
+        budget.confirm_before_deadline(step)
         if not stat.S_ISLNK(final.st_mode) or not _same_entry_state(initial, final):
             raise OSError(
                 f"Symbolic link {display_path!r} changed while it was captured."
@@ -655,10 +827,13 @@ def _read_supported_entry(
     flags = os.O_RDONLY
     for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
         flags |= getattr(os, name, 0)
+    budget.check(step)
     descriptor = os.open(physical_path, flags)
     try:
+        budget.confirm_before_deadline(step)
         opened = os.fstat(descriptor)
         current = physical_path.lstat()
+        budget.confirm_before_deadline(step)
         if (
             not stat.S_ISREG(opened.st_mode)
             or _is_reparse_point(current)
@@ -670,10 +845,17 @@ def _read_supported_entry(
                 f"Regular file {display_path!r} changed before it could be captured."
             )
         chunks: list[bytes] = []
-        while chunk := os.read(descriptor, 1024 * 1024):
+        while True:
+            budget.check(step)
+            chunk = os.read(descriptor, 1024 * 1024)
+            budget.confirm_before_deadline(step)
+            if not chunk:
+                break
             chunks.append(chunk)
+        budget.check(step)
         final = os.fstat(descriptor)
         final_entry = physical_path.lstat()
+        budget.confirm_before_deadline(step)
         if (
             not _same_file_state(opened, final)
             or not _same_file_state(final, final_entry)
@@ -699,6 +881,8 @@ def _read_supported_entry(
 def _untracked_regular_paths(
     repo_path: Path,
     paths: Iterable[str],
+    *,
+    budget: InspectionBudget,
 ) -> tuple[str, ...]:
     regular: list[str] = []
     for path in paths:
@@ -706,6 +890,7 @@ def _untracked_regular_paths(
             repo_path,
             path,
             tracked_mode=None,
+            budget=budget,
         )
         if mode in {_REGULAR_MODE, _EXECUTABLE_MODE}:
             regular.append(path)
@@ -715,22 +900,28 @@ def _untracked_regular_paths(
 def _require_supported_untracked_entry(
     repo_path: Path,
     path: str,
+    *,
+    budget: InspectionBudget,
 ) -> _CapturedRepositoryEntry:
     return _capture_repository_entry(
         repo_path,
         path,
         tracked_mode=None,
+        budget=budget,
     )
 
 
 def _require_captured_entry_unchanged(
     path: str,
     captured: _CapturedRepositoryEntry,
+    *,
+    budget: InspectionBudget,
 ) -> None:
     current = _capture_repository_entry(
         captured.repository_path,
         path,
         tracked_mode=None,
+        budget=budget,
     )
     same_ancestors = len(captured.ancestor_states) == len(
         current.ancestor_states
@@ -797,11 +988,13 @@ def _prepare_baseline_index(
     baseline_sha: str,
     *,
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> None:
     _run_git(
         repo_path,
         ("read-tree", baseline_sha),
         environment=environment,
+        budget=budget,
     )
 
 
@@ -811,6 +1004,7 @@ def _reject_content_transformations(
     *,
     baseline_sha: str,
     baseline_environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> None:
     current_environment = os.environ.copy()
     for path in _unique(paths):
@@ -819,12 +1013,14 @@ def _reject_content_transformations(
             path,
             cached=False,
             environment=current_environment,
+            budget=budget,
         )
         baseline = _attributes(
             repo_path,
             path,
             cached=True,
             environment=baseline_environment,
+            budget=budget,
         )
         for source, values, environment, attribute_source in (
             ("current", current, current_environment, None),
@@ -836,6 +1032,7 @@ def _reject_content_transformations(
                 values,
                 environment=environment,
                 attribute_source=attribute_source,
+                budget=budget,
             )
             if active:
                 detail = ", ".join(active)
@@ -850,6 +1047,8 @@ def _reject_content_transformations(
 def _reject_current_content_transformations(
     repo_path: Path,
     paths: Iterable[str],
+    *,
+    budget: InspectionBudget,
 ) -> None:
     current_environment = os.environ.copy()
     for path in paths:
@@ -858,6 +1057,7 @@ def _reject_current_content_transformations(
             path,
             cached=False,
             environment=current_environment,
+            budget=budget,
         )
         active = _active_transformations(
             repo_path,
@@ -865,6 +1065,7 @@ def _reject_current_content_transformations(
             values,
             environment=current_environment,
             attribute_source=None,
+            budget=budget,
         )
         if active:
             raise GitCommandError(
@@ -880,6 +1081,7 @@ def _active_transformations(
     *,
     environment: Mapping[str, str] | None,
     attribute_source: str | None,
+    budget: InspectionBudget,
 ) -> list[str]:
     ambiguous = {
         name: value
@@ -892,6 +1094,7 @@ def _active_transformations(
         ambiguous,
         environment=environment,
         attribute_source=attribute_source,
+        budget=budget,
     )
     return [
         f"{name}={value}"
@@ -907,6 +1110,7 @@ def _ambiguous_attribute_values_are_active(
     *,
     environment: Mapping[str, str] | None,
     attribute_source: str | None,
+    budget: InspectionBudget,
 ) -> frozenset[str]:
     if any(value not in _INACTIVE_ATTRIBUTE_VALUES for value in values.values()):
         raise ValueError("Only reserved-looking attribute values are ambiguous.")
@@ -919,6 +1123,7 @@ def _ambiguous_attribute_values_are_active(
             repo_path,
             path,
             environment=environment,
+            budget=budget,
         )
     else:
         if environment is None:
@@ -928,6 +1133,7 @@ def _ambiguous_attribute_values_are_active(
             path,
             attribute_source,
             environment=environment,
+            budget=budget,
         )
     markers = _attribute_probe_markers(values, sources)
     replacements = {
@@ -956,6 +1162,7 @@ def _ambiguous_attribute_values_are_active(
         repo_path,
         path,
         transformed_sources,
+        budget=budget,
     )
     return frozenset(name for name, marker in markers.items() if probed[name] == marker)
 
@@ -1038,12 +1245,14 @@ def _git_evaluated_attributes(
     repo_path: Path,
     path: str,
     sources: Sequence[_AttributeSource],
+    *,
+    budget: InspectionBudget,
 ) -> dict[str, str]:
     with tempfile.TemporaryDirectory(
         prefix="ticket-automation-attribute-probe-"
     ) as root:
         scratch = Path(root)
-        environment = _temporary_git_environment(repo_path, scratch)
+        environment = _temporary_git_environment(repo_path, scratch, budget=budget)
         worktree = scratch / "worktree"
         worktree.mkdir()
         environment["GIT_WORK_TREE"] = str(worktree)
@@ -1080,6 +1289,7 @@ def _git_evaluated_attributes(
                 repo_path,
                 ("config", "core.attributesFile", str(external_path)),
                 environment=environment,
+                budget=budget,
             )
 
         return _attributes(
@@ -1087,6 +1297,7 @@ def _git_evaluated_attributes(
             path,
             cached=False,
             environment=environment,
+            budget=budget,
         )
 
 
@@ -1105,11 +1316,13 @@ def _baseline_attribute_sources(
     baseline_sha: str,
     *,
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> tuple[_AttributeSource, ...]:
     baseline = _baseline_entries(
         repo_path,
         baseline_sha,
         environment=environment,
+        budget=budget,
     )
     sources: list[_AttributeSource] = []
     for attribute_path in _repository_attribute_paths(path):
@@ -1124,6 +1337,7 @@ def _baseline_attribute_sources(
             repo_path,
             ("cat-file", "blob", entry.object_id),
             environment=environment,
+            budget=budget,
         )
         sources.append(
             _AttributeSource(
@@ -1140,6 +1354,7 @@ def _current_attribute_sources(
     path: str,
     *,
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> tuple[_AttributeSource, ...]:
     sources: list[_AttributeSource] = []
     alternate_tree = environment.get("GIT_ATTR_SOURCE")
@@ -1150,13 +1365,14 @@ def _current_attribute_sources(
                 path,
                 alternate_tree,
                 environment=environment,
+                budget=budget,
             )
         )
     else:
         index = _tracked_entries(repo_path, environment=environment)
         for relative_path in _repository_attribute_paths(path):
             candidate = repo_path / Path(relative_path)
-            source = _read_optional_attribute_source(candidate)
+            source = _read_optional_attribute_source(candidate, budget=budget)
             if source is None:
                 entry = index.get(relative_path)
                 if entry is not None:
@@ -1169,6 +1385,7 @@ def _current_attribute_sources(
                         repo_path,
                         ("cat-file", "blob", entry.object_id),
                         environment=environment,
+                        budget=budget,
                     ).stdout
             if source is not None:
                 sources.append(
@@ -1183,7 +1400,7 @@ def _current_attribute_sources(
         repo_path,
         environment=environment,
     ):
-        source = _read_optional_attribute_source(candidate)
+        source = _read_optional_attribute_source(candidate, budget=budget)
         if source is not None:
             sources.append(
                 _AttributeSource(
@@ -1249,7 +1466,20 @@ def _single_git_path(output: bytes, description: str) -> Path:
     return Path(os.fsdecode(encoded))
 
 
-def _read_optional_attribute_source(path: Path) -> bytes | None:
+def _read_optional_attribute_source(
+    path: Path, *, budget: InspectionBudget
+) -> bytes | None:
+    return run_inspection_worker(
+        _read_optional_attribute_source_local,
+        (path, budget),
+        budget=budget,
+        step=f"read Git attribute source {path}",
+    )
+
+
+def _read_optional_attribute_source_local(
+    path: Path, budget: InspectionBudget
+) -> bytes | None:
     try:
         details = path.lstat()
     except FileNotFoundError:
@@ -1259,10 +1489,12 @@ def _read_optional_attribute_source(path: Path) -> bytes | None:
             f"Cannot safely inspect Git attribute source {str(path)!r}; "
             "expected a non-linked regular file."
         )
-    _, content = _read_supported_entry(
+    _, content = _read_supported_entry_local(
         path,
-        display_path=str(path),
-        tracked_mode=_REGULAR_MODE,
+        str(path),
+        _REGULAR_MODE,
+        False,
+        budget,
     )
     return content
 
@@ -1273,12 +1505,13 @@ def _attributes(
     *,
     cached: bool,
     environment: Mapping[str, str] | None = None,
+    budget: InspectionBudget,
 ) -> dict[str, str]:
     args = ["check-attr", "-z"]
     if cached:
         args.append("--cached")
     args.extend((*_TRANSFORM_ATTRIBUTES, "--", path))
-    result = _run_git(repo_path, args, environment=environment)
+    result = _run_git(repo_path, args, environment=environment, budget=budget)
     items = result.stdout.split(b"\0")
     if not items or items[-1] != b"":
         raise GitCommandError("Git attribute output was not NUL-terminated.")
@@ -1307,8 +1540,14 @@ def _tracked_patch(
     desired: Mapping[str, _IndexEntry],
     *,
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> bytes:
-    _run_git(repo_path, ("read-tree", "--empty"), environment=environment)
+    _run_git(
+        repo_path,
+        ("read-tree", "--empty"),
+        environment=environment,
+        budget=budget,
+    )
     if desired:
         payload = b"".join(
             f"{entry.mode} {entry.object_id}\t".encode("ascii")
@@ -1321,6 +1560,7 @@ def _tracked_patch(
             ("update-index", "-z", "--index-info"),
             environment=environment,
             stdin=payload,
+            budget=budget,
         )
     result = _run_git(
         repo_path,
@@ -1339,6 +1579,7 @@ def _tracked_patch(
             "--",
         ),
         environment=environment,
+        budget=budget,
     )
     if result.stdout and not result.stdout.endswith(b"\n"):
         raise GitCommandError("Tracked Git patch output was not line-terminated.")
@@ -1352,11 +1593,17 @@ def _run_git(
     environment: Mapping[str, str] | None = None,
     stdin: bytes | None = None,
     accepted_returncodes: tuple[int, ...] = (0,),
+    budget: InspectionBudget | None = None,
 ) -> BinaryProcessResult:
     command = ("git", *args)
-    result = run_binary_command(
+    if budget is None and isinstance(environment, _InspectionEnvironment):
+        budget = environment.budget
+    budget = budget or InspectionBudget("Git audit probe", InspectionPolicy())
+    result = run_inspection_command(
         command,
         cwd=repo_path,
+        budget=budget,
+        step="git " + " ".join(args),
         stdin=stdin,
         env=environment,
     )

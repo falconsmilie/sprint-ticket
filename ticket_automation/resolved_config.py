@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.metadata import version as distribution_version
@@ -31,8 +30,10 @@ from .config import (
     VerificationOutputSettings,
     VerificationSettings,
 )
+from .inspection import InspectionBudget, InspectionPolicy, run_inspection_worker
+from .process_supervision import run_owned_process
 
-RESOLVED_RUN_POLICY_SCHEMA_VERSION = 4
+RESOLVED_RUN_POLICY_SCHEMA_VERSION = 5
 _APPLICATION_VERSION = distribution_version("ticket-automation")
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -175,6 +176,7 @@ class ResolvedRunPolicy:
     protected_branches: tuple[str, ...]
     verification_commands: tuple[VerificationCommand, ...]
     verification_output: VerificationOutputSettings
+    inspection: InspectionPolicy
     max_correction_rounds: int
     task_policies: tuple[ResolvedTaskPolicy, ...]
     provider_policies: tuple[ResolvedProviderPolicy, ...]
@@ -222,6 +224,10 @@ class ResolvedRunPolicy:
         if not isinstance(self.verification_output, VerificationOutputSettings):
             raise ResolvedRunPolicyError(
                 "resolved_policy verification.output has the wrong type."
+            )
+        if not isinstance(self.inspection, InspectionPolicy):
+            raise ResolvedRunPolicyError(
+                "resolved_policy inspection has the wrong type."
             )
         if (
             not isinstance(self.max_correction_rounds, int)
@@ -288,6 +294,10 @@ class ResolvedRunPolicy:
                     "review_summary_max_bytes": self.verification_output.review_summary_max_bytes,
                 },
             },
+            "inspection": {
+                "timeout_seconds": self.inspection.timeout_seconds,
+                "command_timeout_seconds": self.inspection.command_timeout_seconds,
+            },
             "tasks": {
                 task.task_kind.value: task.to_dict() for task in self.task_policies
             },
@@ -326,6 +336,7 @@ class ResolvedRunPolicy:
                 "schema_version",
                 "target_repository",
                 "verification",
+                "inspection",
                 "tasks",
                 "providers",
                 "ticket_automation",
@@ -335,6 +346,7 @@ class ResolvedRunPolicy:
         )
         target = _require_table(data, "target_repository")
         verification = _require_table(data, "verification")
+        inspection = _require_table(data, "inspection")
         package = _require_table(data, "ticket_automation")
         source = _require_table(package, "source")
         assets = _require_table(data, "policy_assets")
@@ -347,6 +359,11 @@ class ResolvedRunPolicy:
             verification,
             {"commands", "max_correction_rounds", "output"},
             context="resolved_policy verification",
+        )
+        _require_exact_keys(
+            inspection,
+            {"timeout_seconds", "command_timeout_seconds"},
+            context="resolved_policy inspection",
         )
         _require_exact_keys(
             package,
@@ -392,6 +409,7 @@ class ResolvedRunPolicy:
             protected_branches=_require_string_tuple(target, "protected_branches"),
             verification_commands=_parse_verification_commands(verification),
             verification_output=_parse_verification_output(verification),
+            inspection=_parse_inspection_policy(inspection),
             max_correction_rounds=_require_positive_int(
                 verification, "max_correction_rounds"
             ),
@@ -544,10 +562,20 @@ def resolve_run_policy(
         )
     git_sha = _ticket_automation_git_sha()
     return ResolvedRunPolicy(
-        target_repository_path=str(Path(target_repository_path).resolve()),
+        target_repository_path=str(
+            run_inspection_worker(
+                _resolve_repository_path,
+                (Path(target_repository_path),),
+                budget=InspectionBudget(
+                    "resolved policy repository path", config.inspection
+                ),
+                step="resolve target repository path",
+            )
+        ),
         protected_branches=config.project.protected_branches,
         verification_commands=config.verification.commands,
         verification_output=config.verification.output,
+        inspection=config.inspection,
         max_correction_rounds=config.runner.max_correction_rounds,
         task_policies=tasks,
         provider_policies=tuple(providers),
@@ -584,6 +612,7 @@ def config_from_resolved_run_policy(resolved: ResolvedRunPolicy) -> AppConfig:
         ),
         source_files=(),
         configuration_directory=_PROJECT_ROOT,
+        inspection=resolved.inspection,
     )
 
 
@@ -938,16 +967,25 @@ def _policy_asset_sha256() -> dict[str, str]:
 
 def _ticket_automation_git_sha() -> str | None:
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(_PROJECT_ROOT), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
+        completed = run_owned_process(
+            ("git", "-C", str(_PROJECT_ROOT), "rev-parse", "HEAD"),
+            cwd=_PROJECT_ROOT,
+            timeout_seconds=5,
+            cleanup_seconds=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return None
-    sha = completed.stdout.strip()
+    if (
+        completed.timed_out
+        or completed.infrastructure_error is not None
+        or not completed.cleanup.tree_termination_confirmed
+        or not completed.cleanup.output_drained
+    ):
+        return None
+    try:
+        sha = completed.stdout.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
     return sha if completed.returncode == 0 and _is_sha(sha) else None
 
 
@@ -1086,6 +1124,22 @@ def _is_sha(value: Any) -> bool:
         and len(value) in {40, 64}
         and all(character in "0123456789abcdef" for character in value)
     )
+
+
+def _parse_inspection_policy(data: dict[str, Any]) -> InspectionPolicy:
+    try:
+        return InspectionPolicy(
+            timeout_seconds=_require_positive_int(data, "timeout_seconds"),
+            command_timeout_seconds=_require_positive_int(
+                data, "command_timeout_seconds"
+            ),
+        )
+    except ValueError as error:
+        raise ResolvedRunPolicyError(str(error)) from error
+
+
+def _resolve_repository_path(path: Path) -> Path:
+    return path.resolve(strict=False)
 
 
 __all__ = [

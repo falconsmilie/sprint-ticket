@@ -16,9 +16,19 @@ from ..run_ownership import RunOwnershipError
 
 class FileSystemFinalPatchCapture:
     def capture(self, request: FinalPatchCaptureRequest) -> FinalPatchReference:
+        repository = GitRepository(
+            request.repository_path,
+            budget=request.inspection_budget,
+            policy=(
+                None
+                if request.inspection_budget is None
+                else request.inspection_budget.policy
+            ),
+        )
         patch = diff_including_untracked(
-            GitRepository(request.repository_path),
+            repository,
             request.baseline_sha,
+            budget=request.inspection_budget,
         )
         if request.run_ownership is not None:
             run_dir = request.run_ownership.validate()

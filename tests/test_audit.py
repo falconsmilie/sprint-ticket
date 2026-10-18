@@ -78,7 +78,7 @@ def test_no_index_diff_raises_controlled_error_instead_of_returning_none(
             stderr=b"",
         )
 
-    monkeypatch.setattr(audit_module, "run_binary_command", fake_run)
+    monkeypatch.setattr(audit_module, "run_inspection_command", fake_run)
     monkeypatch.setattr(
         audit_module,
         "_reject_current_content_transformations",
@@ -106,7 +106,7 @@ def test_no_index_diff_rejects_exit_one_without_difference_output(
             stderr=b"fatal: path does not exist",
         )
 
-    monkeypatch.setattr(audit_module, "run_binary_command", fake_run)
+    monkeypatch.setattr(audit_module, "run_inspection_command", fake_run)
     monkeypatch.setattr(
         audit_module,
         "_reject_current_content_transformations",

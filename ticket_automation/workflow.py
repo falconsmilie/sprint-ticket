@@ -37,6 +37,7 @@ from .failure_classification import (
 from .git import GitRepository
 from .git_safety import WorkspaceSnapshot
 from .implementation import ImplementationStageResult
+from .inspection import InspectionFailure
 from .locking import RepositoryRunLock, acquire_repository_run_lock
 from .models import (
     TERMINAL_WORKFLOW_STATES,
@@ -189,6 +190,7 @@ def run_ticket_lifecycle(
         run_id=None,
         current_state=WorkflowState.PREPARING.value,
         clock=clock,
+        inspection_policy=config.inspection,
     ) as repository_lock:
         return _run_ticket_lifecycle_locked(
             config,
@@ -286,6 +288,7 @@ def resume_ticket_lifecycle(
         run_id=run_record.run_id,
         current_state=run_record.state.value,
         clock=clock,
+        inspection_policy=config.inspection,
     ) as repository_lock:
         return _resume_ticket_lifecycle_locked(
             config,
@@ -569,8 +572,13 @@ def _drive_lifecycle_safely(
         )
     except RunError as error:
         controller_error = str(error)
+        repository_uncertain = False
+    except InspectionFailure as error:
+        controller_error = str(error)
+        repository_uncertain = True
     except Exception as error:  # noqa: BLE001 - terminal evidence must be persisted.
         controller_error = f"{exception_prefix}: {type(error).__name__}: {error}"
+        repository_uncertain = False
     return _controller_failure_result(
         run_dir,
         preflight_result,
@@ -581,6 +589,7 @@ def _drive_lifecycle_safely(
         clock=clock,
         run_record=run_record,
         run_ownership=run_ownership,
+        repository_uncertain=repository_uncertain,
     )
 
 
@@ -627,8 +636,13 @@ def _start_stage_attempt(
     }:
         try:
             before_fingerprint = WorkspaceSnapshot.capture(
-                GitRepository(Path(run_record.target_repository_path))
+                GitRepository(
+                    Path(run_record.target_repository_path),
+                    policy=run_record.resolved_policy.inspection,
+                )
             ).fingerprint
+        except InspectionFailure:
+            raise
         except (OSError, RuntimeError, ValueError):
             pass
     return start_attempt(
@@ -665,6 +679,7 @@ def _controller_failure_result(
     clock: Callable[[], datetime] | None,
     run_record: RunRecord,
     run_ownership: RunOwnership | None,
+    repository_uncertain: bool = False,
 ) -> LifecycleResult:
     try:
         _require_owned_run(run_dir, run_ownership)
@@ -673,6 +688,7 @@ def _controller_failure_result(
             controller_error=controller_error,
             clock=clock,
             run_ownership=run_ownership,
+            repository_uncertain=repository_uncertain,
         )
     except RunOwnershipError as error:
         return _ownership_failure_result(
@@ -683,12 +699,20 @@ def _controller_failure_result(
             error,
         )
     _update_repository_lock(repository_lock, run_record)
-    _publish_terminal_report(
-        report_publisher,
-        run_dir,
-        run_record,
-        run_ownership=run_ownership,
-    )
+    if repository_uncertain:
+        _publish_minimal_terminal_report(
+            report_publisher,
+            run_dir,
+            run_record,
+            run_ownership=run_ownership,
+        )
+    else:
+        _publish_terminal_report(
+            report_publisher,
+            run_dir,
+            run_record,
+            run_ownership=run_ownership,
+        )
     return LifecycleResult(
         run_dir=run_dir,
         run_record=run_record,
@@ -740,12 +764,32 @@ def _publish_terminal_report(
         return None
 
 
+def _publish_minimal_terminal_report(
+    publisher: TerminalReportPublisher,
+    run_dir: Path,
+    run_record: RunRecord,
+    *,
+    run_ownership: RunOwnership | None,
+) -> None:
+    publish = getattr(publisher, "publish_minimal", None)
+    if publish is None:
+        return
+    try:
+        _require_owned_run(run_dir, run_ownership)
+        publish(run_dir, run_record, run_ownership=run_ownership)
+    except RunOwnershipError:
+        raise
+    except Exception:  # noqa: BLE001 - reporting cannot mask terminal state.
+        return
+
+
 def _mark_controller_exception(
     run_dir: Path,
     *,
     controller_error: str,
     clock: Callable[[], datetime] | None,
     run_ownership: RunOwnership | None,
+    repository_uncertain: bool = False,
 ) -> RunRecord:
     run_record = (
         load_run_record(run_dir / RUN_RECORD_FILE)
@@ -758,6 +802,7 @@ def _mark_controller_exception(
         run_dir,
         run_record,
         message=controller_error,
+        repository_uncertain=repository_uncertain,
     )
     return _mark_terminal_stop(
         run_dir,

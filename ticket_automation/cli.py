@@ -14,6 +14,7 @@ from .config import (
     format_config_summary,
     load_config,
 )
+from .inspection import InspectionFailure
 from .locking import RepositoryLockError, active_repository_locks
 from .preflight import format_preflight_result, run_preflight
 from .presentation.lifecycle import format_lifecycle_result
@@ -144,6 +145,9 @@ def _handle_run(args: argparse.Namespace) -> int:
     except RepositoryLockError as error:
         print(f"Run error: {error}", file=sys.stderr)
         return 1
+    except InspectionFailure as error:
+        print(f"Inspection error: {error}", file=sys.stderr)
+        return 1
     except RunError as error:
         print(f"Run error: {error}", file=sys.stderr)
         return 1
@@ -184,6 +188,9 @@ def _handle_resume(args: argparse.Namespace) -> int:
         return 1
     except RepositoryLockError as error:
         print(f"Run error: {error}", file=sys.stderr)
+        return 1
+    except InspectionFailure as error:
+        print(f"Inspection error: {error}", file=sys.stderr)
         return 1
 
     print(format_lifecycle_result(result))

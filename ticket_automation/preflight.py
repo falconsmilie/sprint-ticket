@@ -12,6 +12,7 @@ from .application.ports.preflight import (
 from .config import AppConfig, VerificationCommand
 from .git import GitCommandError, GitRepository
 from .git_safety import WorkspaceSnapshot
+from .inspection import InspectionBudget, InspectionFailure, run_inspection_worker
 from .locking import active_repository_locks, canonical_repository_identity
 
 
@@ -19,8 +20,18 @@ def _run_common_preflight(config: AppConfig) -> PreflightResult:
     """Run repository and verification checks shared by every provider."""
     checks: list[PreflightCheck] = []
     repo_path = config.project.repo
+    budget = InspectionBudget("common repository preflight", config.inspection)
 
-    if not repo_path.exists():
+    try:
+        repository_exists = run_inspection_worker(
+            _path_exists,
+            (repo_path,),
+            budget=budget,
+            step="check configured repository path",
+        )
+    except InspectionFailure as error:
+        return PreflightResult((_fail("Repository", str(error)),))
+    if not repository_exists:
         return PreflightResult(
             (
                 _fail(
@@ -31,10 +42,14 @@ def _run_common_preflight(config: AppConfig) -> PreflightResult:
         )
     checks.append(_pass("Repository"))
 
-    repository = GitRepository(repo_path)
+    repository = GitRepository(
+        repo_path,
+        policy=config.inspection,
+        budget=budget,
+    )
     try:
         is_repository = repository.is_repository()
-    except OSError as error:
+    except (InspectionFailure, OSError) as error:
         return PreflightResult(
             (
                 *checks,
@@ -49,9 +64,15 @@ def _run_common_preflight(config: AppConfig) -> PreflightResult:
             )
         )
     checks.append(_pass("Git repository"))
-    _check_repository_lock(repo_path, checks)
+    try:
+        _check_repository_lock(repo_path, checks, budget=budget)
+    except InspectionFailure as error:
+        return PreflightResult((*checks, _fail("Repository lock", str(error))))
 
-    snapshot = WorkspaceSnapshot.capture(repository)
+    try:
+        snapshot = WorkspaceSnapshot.capture(repository, budget=budget)
+    except InspectionFailure as error:
+        return PreflightResult((*checks, _fail("Git inspection", str(error))))
     if not snapshot.inspection_complete:
         checks.append(_fail("Git inspection", "; ".join(snapshot.inspection_errors)))
     else:
@@ -96,7 +117,7 @@ def _check_working_tree(
 
     try:
         tracked_paths = repository.unstaged_files()
-    except GitCommandError as error:
+    except (GitCommandError, InspectionFailure) as error:
         checks.append(
             _fail(
                 "Working tree",
@@ -198,8 +219,10 @@ def _check_executable(
 def _check_repository_lock(
     repo_path: Path,
     checks: list[PreflightCheck],
+    *,
+    budget: InspectionBudget,
 ) -> None:
-    identity = canonical_repository_identity(repo_path)
+    identity = canonical_repository_identity(repo_path, budget=budget)
     conflicts = tuple(
         lock
         for lock in active_repository_locks()
@@ -222,6 +245,10 @@ def _check_repository_lock(
 
 def _pass(name: str, message: str = "") -> PreflightCheck:
     return PreflightCheck(name=name, status=PreflightStatus.PASS, message=message)
+
+
+def _path_exists(path: Path) -> bool:
+    return path.exists()
 
 
 def _fail(name: str, message: str) -> PreflightCheck:

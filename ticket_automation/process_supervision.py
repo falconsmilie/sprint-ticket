@@ -6,9 +6,10 @@ import ctypes
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -308,20 +309,39 @@ def run_owned_process(
     popen: Callable[..., subprocess.Popen[bytes]] | None = None,
     stdout_sink: Callable[[bytes], bool] | None = None,
     stderr_sink: Callable[[bytes], bool] | None = None,
+    stdin: bytes | None = None,
+    stdin_file: BinaryIO | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> OwnedProcessResult:
     """Run one command while owning descendants until confirmed cleanup."""
 
+    if stdin is not None and stdin_file is not None:
+        raise ValueError("stdin and stdin_file are mutually exclusive")
+    owned_input_file = None
+    if stdin is not None:
+        owned_input_file = tempfile.TemporaryFile(  # noqa: SIM115 - finalizer.
+            prefix="ticket-automation-process-input-"
+        )
+        owned_input_file.write(stdin)
+        owned_input_file.seek(0)
+    process_input = stdin_file if stdin_file is not None else owned_input_file
     popen_options: dict[str, object] = {
         "cwd": cwd,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL if process_input is None else process_input,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
+        "env": env,
     }
     popen_options.update(containment_popen_options())
     started = monotonic()
     launcher = subprocess.Popen if popen is None else popen
-    process = launcher(argv, **popen_options)
+    try:
+        process = launcher(argv, **popen_options)
+    except BaseException:
+        if owned_input_file is not None:
+            owned_input_file.close()
+        raise
     containment: ProcessContainment | None = None
     collectors: tuple[_OutputCollector, _OutputCollector] | None = None
     output_stop_requested = threading.Event()
@@ -426,6 +446,11 @@ def run_owned_process(
             try:
                 containment.close()
             except (OSError, RuntimeError):
+                pass
+        if owned_input_file is not None:
+            try:
+                owned_input_file.close()
+            except (OSError, ValueError):
                 pass
 
 

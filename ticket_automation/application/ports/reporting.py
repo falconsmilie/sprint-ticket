@@ -47,6 +47,14 @@ class TerminalReportPublisher(Protocol):
         run_ownership: RunOwnership | None = None,
     ) -> ReportPublication | None: ...
 
+    def publish_minimal(
+        self,
+        run_dir: Path,
+        run_record: RunRecord,
+        *,
+        run_ownership: RunOwnership | None = None,
+    ) -> None: ...
+
 
 __all__ = [
     "GitSafetyPublication",

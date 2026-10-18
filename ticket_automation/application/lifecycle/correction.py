@@ -79,6 +79,16 @@ def _stop_category(result: CorrectionStageResult) -> StopCategory | None:
         return None
     if result.agent_execution is not None and result.agent_execution.failure_category:
         return StopCategory.REPOSITORY_UNCERTAIN
+    if (
+        result.workspace_guard is not None
+        and result.workspace_guard.has_inspection_failure
+    ):
+        return StopCategory.REPOSITORY_UNCERTAIN
+    if any(
+        violation.name in {"workspace-inspection", "worktree-inspection"}
+        for violation in result.safety_violations
+    ):
+        return StopCategory.REPOSITORY_UNCERTAIN
     if result.safety_violations or (
         result.workspace_guard is not None and result.workspace_guard.has_violation
     ):

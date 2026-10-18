@@ -825,7 +825,11 @@ def _metadata(
         "sandbox": sandbox_for(request.repository_access).value,
         "model": settings.model,
         "reasoning_effort": settings.reasoning_effort,
-        "repository_path": str(request.repository_path.resolve()),
+        "repository_path": str(
+            request.repository_path
+            if request.repository_path.is_absolute()
+            else request.repository_path.absolute()
+        ),
         "output_schema_path": str(_schema_for(request.task_kind).resolve()),
         "structured_result_present": structured_result_present,
     }

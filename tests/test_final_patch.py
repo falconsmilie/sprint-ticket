@@ -15,7 +15,13 @@ from ticket_automation.application.ports.handoff import FinalPatchCaptureRequest
 from ticket_automation.audit import changed_files_including_untracked
 from ticket_automation.git import GitCommandError, GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
+from ticket_automation.infrastructure import final_patch as final_patch_module
 from ticket_automation.infrastructure.final_patch import FileSystemFinalPatchCapture
+from ticket_automation.inspection import (
+    InspectionBudget,
+    InspectionFailure,
+    InspectionPolicy,
+)
 from ticket_automation.process_output import BinaryProcessResult
 
 
@@ -46,6 +52,75 @@ def _capture(repository: Path, baseline: str, destination: Path):
             destination=destination,
         )
     )
+
+
+def test_final_patch_adapter_uses_the_handoff_shared_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = InspectionBudget(
+        "final handoff inspection",
+        InspectionPolicy(timeout_seconds=7, command_timeout_seconds=3),
+    )
+    observed: list[InspectionBudget | None] = []
+
+    def capture_diff(repository, baseline_sha, *, budget=None):
+        del repository, baseline_sha
+        observed.append(budget)
+        return b"patch bytes\n"
+
+    monkeypatch.setattr(final_patch_module, "diff_including_untracked", capture_diff)
+    destination = tmp_path / "final.patch"
+
+    FileSystemFinalPatchCapture().capture(
+        FinalPatchCaptureRequest(
+            repository_path=tmp_path,
+            baseline_sha="a" * 40,
+            destination=destination,
+            inspection_budget=budget,
+        )
+    )
+
+    assert observed == [budget]
+    assert destination.read_bytes() == b"patch bytes\n"
+
+
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_final_patch_filesystem_timeout_does_not_publish_partial_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = create_git_repo(tmp_path / "repository")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    repository.joinpath("file.txt").write_text("changed\n", encoding="utf-8")
+    destination = tmp_path / "run" / "final.patch"
+    destination.parent.mkdir()
+    budget = InspectionBudget(
+        "final handoff inspection",
+        InspectionPolicy(timeout_seconds=5, command_timeout_seconds=2),
+    )
+
+    def fail_read_worker(function, args, *, budget, step):
+        del function, args
+        raise InspectionFailure(
+            operation=budget.operation,
+            step=step,
+            limit_seconds=budget.remaining_seconds,
+            elapsed_seconds=budget.elapsed_seconds,
+            reason="the shared operation deadline was reached",
+        )
+
+    monkeypatch.setattr(audit_module, "run_inspection_worker", fail_read_worker)
+
+    with pytest.raises(InspectionFailure, match="final handoff inspection"):
+        FileSystemFinalPatchCapture().capture(
+            FinalPatchCaptureRequest(
+                repository_path=repository,
+                baseline_sha=baseline,
+                destination=destination,
+                inspection_budget=budget,
+            )
+        )
+
+    assert not destination.exists()
 
 
 def _prepare_replay(
@@ -445,7 +520,7 @@ def test_capture_rejects_uninspectable_index_state_before_publication(
     repository = create_git_repo(tmp_path / "repository")
     baseline = run_git(repository, "rev-parse", "HEAD")
     destination = tmp_path / "run" / "final.patch"
-    original_run = audit_module.run_binary_command
+    original_run = audit_module.run_inspection_command
 
     def invalid_index_state(command, **kwargs):
         result = original_run(command, **kwargs)
@@ -458,7 +533,7 @@ def test_capture_rejects_uninspectable_index_state_before_publication(
             )
         return result
 
-    monkeypatch.setattr(audit_module, "run_binary_command", invalid_index_state)
+    monkeypatch.setattr(audit_module, "run_inspection_command", invalid_index_state)
 
     with pytest.raises(GitCommandError, match="unexpected ls-files tag 'X'"):
         _capture(repository, baseline, destination)
@@ -630,7 +705,7 @@ def test_untracked_aba_mutation_during_no_index_read_fails_before_publication(
     transient = b"\x00transient-race\xfe"
     untracked.write_bytes(accepted)
     destination = tmp_path / "run" / "final.patch"
-    original_run = audit_module.run_binary_command
+    original_run = audit_module.run_inspection_command
     raced = False
 
     def race_no_index(command, **kwargs):
@@ -644,7 +719,7 @@ def test_untracked_aba_mutation_during_no_index_read_fails_before_publication(
                 untracked.write_bytes(accepted)
         return original_run(command, **kwargs)
 
-    monkeypatch.setattr(audit_module, "run_binary_command", race_no_index)
+    monkeypatch.setattr(audit_module, "run_inspection_command", race_no_index)
 
     with pytest.raises(OSError, match="changed while Git captured its patch"):
         _capture(repository, baseline, destination)
@@ -668,7 +743,7 @@ def test_untracked_mode_aba_during_no_index_read_fails_before_publication(
     untracked.write_bytes(b"#!/bin/sh\n")
     untracked.chmod(0o644)
     destination = tmp_path / "run" / "final.patch"
-    original_run = audit_module.run_binary_command
+    original_run = audit_module.run_inspection_command
     raced = False
 
     def race_no_index(command, **kwargs):
@@ -682,7 +757,7 @@ def test_untracked_mode_aba_during_no_index_read_fails_before_publication(
                 untracked.chmod(0o644)
         return original_run(command, **kwargs)
 
-    monkeypatch.setattr(audit_module, "run_binary_command", race_no_index)
+    monkeypatch.setattr(audit_module, "run_inspection_command", race_no_index)
 
     with pytest.raises(OSError, match="changed while Git captured its patch"):
         _capture(repository, baseline, destination)

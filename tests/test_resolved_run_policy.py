@@ -27,6 +27,7 @@ from ticket_automation.config import (
     VerificationCommand,
     VerificationSettings,
 )
+from ticket_automation.inspection import InspectionPolicy
 from ticket_automation.resolved_config import (
     ResolvedRunPolicy,
     ResolvedRunPolicyError,
@@ -166,6 +167,45 @@ def test_distinct_task_deadlines_round_trip_and_reconstruct_configuration(tmp_pa
         AgentTaskKind.CORRECTION: 7100.0,
     }
     assert reconstructed.agents.timeouts == config.agents.timeouts
+    assert reconstructed.inspection == config.inspection
+
+
+def test_inspection_policy_round_trips_and_ignores_later_local_policy(tmp_path):
+    provider_id = ProviderId("shared")
+    registration = StubRegistration(provider_id)
+    config = _policy_config(
+        tmp_path,
+        assignments={kind: provider_id for kind in AgentTaskKind},
+        registrations={provider_id: registration},
+    )
+    config = replace(
+        config,
+        inspection=InspectionPolicy(
+            timeout_seconds=47,
+            command_timeout_seconds=13,
+        ),
+    )
+    resolved = resolve_run_policy(
+        config,
+        target_repository_path=tmp_path,
+        assignments=config.agents.assignments,
+        provider_policies={provider_id: StubPolicy("value")},
+        provider_registrations={provider_id: registration},
+    )
+
+    later_local = replace(
+        config,
+        inspection=InspectionPolicy(
+            timeout_seconds=120,
+            command_timeout_seconds=30,
+        ),
+    )
+    restored = config_from_resolved_run_policy(
+        ResolvedRunPolicy.from_dict(resolved.to_dict())
+    )
+
+    assert later_local.inspection != restored.inspection
+    assert restored.inspection == InspectionPolicy(47, 13)
 
 
 def test_exact_float_boundary_deadline_serializes_and_reconstructs(tmp_path):

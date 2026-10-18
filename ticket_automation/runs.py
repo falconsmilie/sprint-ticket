@@ -126,7 +126,7 @@ class BaselineRecord:
         snapshot = WorkspaceSnapshot.capture(repository)
         violations = workspace_safety_changes(
             snapshot,
-            expected_repository_path=repository.path,
+            expected_repository_path=snapshot.repository_path,
             expected_branch=snapshot.branch,
             expected_head_sha=snapshot.head_sha or "<unknown>",
             require_empty_staging=True,
@@ -391,7 +391,7 @@ def create_run_snapshot(
     if not preflight_result.passed:
         raise RunPreflightError(preflight_result)
 
-    repository = GitRepository(config.project.repo)
+    repository = GitRepository(config.project.repo, policy=config.inspection)
     timestamp = timestamp_now(clock)
     baseline_record = _capture_baseline(
         repository,
@@ -456,12 +456,14 @@ def _validate_new_run_policy(
 ) -> None:
     if not isinstance(resolved_policy, ResolvedRunPolicy):
         raise RunError("Resolved run policy has the wrong type.")
-    expected_repository = str(Path(baseline_record.repository_path).resolve())
+    expected_repository = Path(baseline_record.repository_path)
+    if not expected_repository.is_absolute():
+        expected_repository = expected_repository.absolute()
     mismatches: list[str] = []
-    if (
-        str(Path(resolved_policy.target_repository_path).resolve())
-        != expected_repository
-    ):
+    resolved_repository = Path(resolved_policy.target_repository_path)
+    if not resolved_repository.is_absolute():
+        resolved_repository = resolved_repository.absolute()
+    if resolved_repository != expected_repository:
         mismatches.append("target repository")
     if resolved_policy.protected_branches != config.project.protected_branches:
         mismatches.append("protected branches")
@@ -469,6 +471,8 @@ def _validate_new_run_policy(
         mismatches.append("verification commands")
     if resolved_policy.verification_output != config.verification.output:
         mismatches.append("verification output policy")
+    if resolved_policy.inspection != config.inspection:
+        mismatches.append("inspection policy")
     if resolved_policy.max_correction_rounds != config.runner.max_correction_rounds:
         mismatches.append("correction limit")
     if resolved_policy.assignments != config.agents.assignments:

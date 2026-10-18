@@ -126,12 +126,6 @@ def uncertain_process_supervisor(monkeypatch):
         owned_processes.append((process, inner, original_kill))
         return RefusingContainment(inner)
 
-    monkeypatch.setattr(
-        process_supervision_module,
-        "contain_process",
-        refuse_process_cleanup,
-    )
-
     def supervisor(
         argv,
         *,
@@ -140,14 +134,20 @@ def uncertain_process_supervisor(monkeypatch):
         stdout_sink=None,
         stderr_sink=None,
     ):
-        result = process_supervision_module.run_owned_process(
-            argv,
-            cwd=cwd,
-            timeout_seconds=timeout_seconds,
-            cleanup_seconds=0.25,
-            stdout_sink=stdout_sink,
-            stderr_sink=stderr_sink,
-        )
+        with monkeypatch.context() as context:
+            context.setattr(
+                process_supervision_module,
+                "contain_process",
+                refuse_process_cleanup,
+            )
+            result = process_supervision_module.run_owned_process(
+                argv,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                cleanup_seconds=0.25,
+                stdout_sink=stdout_sink,
+                stderr_sink=stderr_sink,
+            )
         supervision_results.append(result)
         return result
 
@@ -533,8 +533,8 @@ def test_verification_snapshot_failure_is_recorded_without_starting_a_process(
     )
     save_run_record(verifying, snapshot.run_dir / "run.json")
 
-    def fail_capture(repository):
-        del repository
+    def fail_capture(repository, *, budget=None, policy=None):
+        del repository, budget, policy
         raise OSError("snapshot unavailable")
 
     monkeypatch.setattr(

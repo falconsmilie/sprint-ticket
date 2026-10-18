@@ -21,6 +21,7 @@ from ..domain.task_results import ResultValidationError, ReviewVerdict
 from ..execution_evidence import read_execution_evidence
 from ..git import GitCommandError, GitRepository
 from ..git_safety import WorkspaceSnapshot
+from ..inspection import InspectionBudget, InspectionFailure
 from ..models import (
     PHASE_DEFINITIONS,
     AttemptPhase,
@@ -247,8 +248,13 @@ class HandoffRejected:
 
     def __post_init__(self, _seal: object) -> None:
         _require_trusted_outcome(_seal)
-        if self.stop_category is not StopCategory.SAFETY_VIOLATION:
-            raise ValueError("Handoff rejection requires the stable safety category.")
+        if self.stop_category not in {
+            StopCategory.SAFETY_VIOLATION,
+            StopCategory.REPOSITORY_UNCERTAIN,
+        }:
+            raise ValueError(
+                "Handoff rejection requires a conservative repository stop category."
+            )
         _validate_reason(self.reason)
 
 
@@ -282,9 +288,26 @@ class HandoffAcceptanceService:
                 reason=request_problem,
                 _seal=_HANDOFF_OUTCOME_SEAL,
             )
-        repository = GitRepository(Path(run_record.target_repository_path))
+        budget = InspectionBudget(
+            "final handoff inspection",
+            run_record.resolved_policy.inspection,
+        )
+        repository = GitRepository(
+            Path(run_record.target_repository_path),
+            policy=run_record.resolved_policy.inspection,
+            budget=budget,
+        )
         try:
-            initial_workspace = WorkspaceSnapshot.capture(repository)
+            initial_workspace = WorkspaceSnapshot.capture(repository, budget=budget)
+        except InspectionFailure as error:
+            return HandoffRejected(
+                stop_category=StopCategory.REPOSITORY_UNCERTAIN,
+                reason=(
+                    "Could not inspect the workspace before human handoff: "
+                    f"{type(error).__name__}: {error}"
+                ),
+                _seal=_HANDOFF_OUTCOME_SEAL,
+            )
         except (GitCommandError, OSError, RuntimeError, TypeError, ValueError) as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
@@ -368,6 +391,7 @@ class HandoffAcceptanceService:
                     baseline_sha=run_record.baseline_sha,
                     destination=request.run_dir / FINAL_PATCH_FILE,
                     run_ownership=request.run_ownership,
+                    inspection_budget=budget,
                 )
             )
             _require_owned_handoff_run(request)
@@ -376,8 +400,19 @@ class HandoffAcceptanceService:
                 expected_destination=request.run_dir / FINAL_PATCH_FILE,
                 run_ownership=request.run_ownership,
             )
-            final_workspace = WorkspaceSnapshot.capture(repository)
+            final_workspace = WorkspaceSnapshot.capture(repository, budget=budget)
             _require_owned_handoff_run(request)
+        except InspectionFailure as error:
+            return HandoffRejected(
+                stop_category=StopCategory.REPOSITORY_UNCERTAIN,
+                reason=(
+                    "Could not capture the final handoff patch safely: "
+                    f"{type(error).__name__}: {error}"
+                ),
+                initial_workspace=initial_workspace,
+                final_workspace=None,
+                _seal=_HANDOFF_OUTCOME_SEAL,
+            )
         except (GitCommandError, OSError, RuntimeError, TypeError, ValueError) as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
@@ -423,7 +458,12 @@ def evaluate_handoff_policy(
         return reject(
             "Repository safety invariants were violated before human handoff."
         )
-    if workspace.repository_path != request.repository_path.resolve(strict=False):
+    expected_repository = (
+        request.repository_path
+        if request.repository_path.is_absolute()
+        else request.repository_path.absolute()
+    )
+    if workspace.repository_path != expected_repository:
         return reject("Repository path changed before human handoff.")
     if workspace.branch != request.expected_branch:
         return reject("Repository branch changed before human handoff.")
@@ -625,9 +665,7 @@ def _read_policy_request(
                     ),
                     require_all_commands_pass=True,
                     require_authoritative_pass=True,
-                    expected_command_cwd=Path(
-                        run_record.target_repository_path
-                    ).resolve(strict=False),
+                    expected_command_cwd=Path(run_record.target_repository_path),
                     expected_attempt_sequence=verification_attempt.sequence,
                     expected_round_index=run_record.current_correction_round,
                     run_ownership=request.run_ownership,
@@ -686,7 +724,7 @@ def _read_policy_request(
                     error
                 )
     return HandoffPolicyRequest(
-        repository_path=Path(run_record.target_repository_path).resolve(strict=False),
+        repository_path=Path(run_record.target_repository_path),
         expected_branch=run_record.starting_branch,
         expected_head_sha=run_record.baseline_sha,
         current_correction_round=run_record.current_correction_round,

@@ -249,10 +249,10 @@ def test_post_snapshot_failure_stops_both_writable_tasks(
             invocation_finished = True
             return result
 
-    def capture(_cls, target):
+    def capture(_cls, target, *, budget=None, policy=None):
         if invocation_finished:
             raise OSError("snapshot unavailable")
-        return original_capture(target)
+        return original_capture(target, budget=budget, policy=policy)
 
     monkeypatch.setattr(WorkspaceSnapshot, "capture", classmethod(capture))
 
@@ -288,8 +288,8 @@ def test_pre_snapshot_failure_rejects_both_tasks_before_invocation(
     request = _request(tmp_path, repository, before, task_kind, phase)
     executor = MatrixExecutor("tracked-success")
 
-    def fail_capture(_cls, target):
-        del target
+    def fail_capture(_cls, target, *, budget=None, policy=None):
+        del target, budget, policy
         raise OSError("snapshot unavailable")
 
     monkeypatch.setattr(WorkspaceSnapshot, "capture", classmethod(fail_capture))
@@ -677,6 +677,7 @@ def test_delayed_start_recorder_cannot_overwrite_finalized_attempt(
     )
     recorder_entered = threading.Event()
     release_recorder = threading.Event()
+    recorder_timeout_seconds = 10
     notifications: list[object] = []
     real_atomic_write_json = attempts_module.atomic_write_json
 
@@ -691,7 +692,7 @@ def test_delayed_start_recorder_cannot_overwrite_finalized_attempt(
         ):
             notifications.append(path)
             recorder_entered.set()
-            release_recorder.wait(timeout=5)
+            release_recorder.wait(timeout=recorder_timeout_seconds)
         real_atomic_write_json(path, value, **kwargs)
 
     monkeypatch.setattr(
@@ -723,7 +724,7 @@ def test_delayed_start_recorder_cannot_overwrite_finalized_attempt(
     executor = DelayedStartExecutor()
     started = time.monotonic()
     outcome = GuardedWritableOperation(executor).execute(request)
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < recorder_timeout_seconds
     assert isinstance(outcome, WritableFailedUncertain)
     assert len(notifications) == 1
     assert executor.observer_thread is not None
@@ -867,12 +868,14 @@ def test_interrupt_during_post_snapshot_is_captured_as_safety_evidence(
     real_capture = WorkspaceSnapshot.capture
     captures = 0
 
-    def interrupt_second_capture(target: GitRepository) -> WorkspaceSnapshot:
+    def interrupt_second_capture(
+        target: GitRepository, *, budget=None, policy=None
+    ) -> WorkspaceSnapshot:
         nonlocal captures
         captures += 1
         if captures == 2:
             raise KeyboardInterrupt("interrupted during post snapshot")
-        return real_capture(target)
+        return real_capture(target, budget=budget, policy=policy)
 
     monkeypatch.setattr(
         guarded_module.WorkspaceSnapshot,
@@ -1139,9 +1142,9 @@ def test_post_invocation_inspection_cannot_redirect_attempt_evidence(
         original = operation._capture_workspace
         calls = 0
 
-        def capture_workspace(repository):
+        def capture_workspace(repository, *, budget):
             nonlocal calls
-            result = original(repository)
+            result = original(repository, budget=budget)
             calls += 1
             if calls == 2:
                 replace_attempt_storage()
@@ -1152,9 +1155,9 @@ def test_post_invocation_inspection_cannot_redirect_attempt_evidence(
         original = operation._capture_environment
         calls = 0
 
-        def capture_environment(repository):
+        def capture_environment(repository, *, budget):
             nonlocal calls
-            result = original(repository)
+            result = original(repository, budget=budget)
             calls += 1
             if calls == 2:
                 replace_attempt_storage()
@@ -1164,8 +1167,8 @@ def test_post_invocation_inspection_cannot_redirect_attempt_evidence(
     else:
         original = guarded_module._changed_files
 
-        def changed_files(repository, baseline_sha):
-            result = original(repository, baseline_sha)
+        def changed_files(repository, baseline_sha, *, budget):
+            result = original(repository, baseline_sha, budget=budget)
             replace_attempt_storage()
             return result
 

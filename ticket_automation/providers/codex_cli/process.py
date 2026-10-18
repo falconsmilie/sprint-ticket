@@ -2302,7 +2302,12 @@ def external_scratch_environment(
             f"Could not create an external Codex scratch directory: {error}"
         ) from error
     try:
-        repository_path = Path(repo_path).resolve()
+        repository_value = Path(repo_path)
+        repository_path = (
+            repository_value
+            if repository_value.is_absolute()
+            else repository_value.absolute()
+        )
         try:
             scratch_path.relative_to(repository_path)
         except ValueError:

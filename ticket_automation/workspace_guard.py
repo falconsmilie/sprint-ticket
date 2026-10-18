@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .inspection import (
+    InspectionBudget,
+    InspectionPolicy,
+    run_inspection_worker,
+)
 from .models import AttemptPhase
 from .persistence import atomic_write_json
 
@@ -123,6 +128,8 @@ class WorkspaceGuardInspection:
 
 def capture_workspace_environment_snapshot(
     repository_path: Path | str,
+    *,
+    budget: InspectionBudget | None = None,
 ) -> WorkspaceEnvironmentSnapshot:
     """Detect credible Python virtual-environment and Conda roots in a repository.
 
@@ -131,6 +138,20 @@ def capture_workspace_environment_snapshot(
     target repository.
     """
 
+    operation_budget = budget or InspectionBudget(
+        "workspace environment scan", InspectionPolicy()
+    )
+    return run_inspection_worker(
+        _capture_workspace_environment_snapshot_local,
+        (Path(repository_path),),
+        budget=operation_budget,
+        step="scan workspace environment tree",
+    )
+
+
+def _capture_workspace_environment_snapshot_local(
+    repository_path: Path,
+) -> WorkspaceEnvironmentSnapshot:
     path = Path(repository_path)
     environments: list[LocalEnvironment] = []
     errors: list[str] = []
@@ -139,7 +160,13 @@ def capture_workspace_environment_snapshot(
     except OSError as error:
         root = path.absolute()
         errors.append(f"repository-path: {error}")
-    _walk_repository(root, root, environments=environments, errors=errors)
+    _walk_repository(
+        root,
+        root,
+        environments=environments,
+        errors=errors,
+        budget=None,
+    )
     return WorkspaceEnvironmentSnapshot(
         repository_path=root,
         environments=tuple(sorted(environments, key=_environment_sort_key)),
@@ -203,8 +230,12 @@ def _walk_repository(
     *,
     environments: list[LocalEnvironment],
     errors: list[str],
+    budget: InspectionBudget | None,
 ) -> None:
-    environment = _detect_environment_root(path)
+    step = f"scan environment directory {_relative_path(path, repository_path)}"
+    if budget is not None:
+        budget.check(step)
+    environment = _detect_environment_root(path, budget=budget, step=step)
     if environment is not None:
         environments.append(environment)
         return
@@ -215,8 +246,12 @@ def _walk_repository(
     except OSError as error:
         errors.append(f"{_relative_path(path, repository_path)}: {error}")
         return
+    if budget is not None:
+        budget.confirm_before_deadline(step)
 
     for entry in entries:
+        if budget is not None:
+            budget.check(step)
         if entry.name in _SKIPPED_DIRECTORY_NAMES:
             continue
         try:
@@ -235,12 +270,20 @@ def _walk_repository(
             repository_path,
             environments=environments,
             errors=errors,
+            budget=budget,
         )
 
 
-def _detect_environment_root(path: Path) -> LocalEnvironment | None:
+def _detect_environment_root(
+    path: Path,
+    *,
+    budget: InspectionBudget | None,
+    step: str,
+) -> LocalEnvironment | None:
     conda_history = path / "conda-meta" / "history"
     if conda_history.is_file():
+        if budget is not None:
+            budget.confirm_before_deadline(step)
         return LocalEnvironment(
             kind="conda",
             root_path=path,
@@ -249,6 +292,8 @@ def _detect_environment_root(path: Path) -> LocalEnvironment | None:
 
     pyvenv = path / "pyvenv.cfg"
     if pyvenv.is_file():
+        if budget is not None:
+            budget.confirm_before_deadline(step)
         return LocalEnvironment(
             kind="python_venv",
             root_path=path,
@@ -256,6 +301,8 @@ def _detect_environment_root(path: Path) -> LocalEnvironment | None:
         )
 
     markers = _credible_python_environment_markers(path)
+    if budget is not None:
+        budget.confirm_before_deadline(step)
     if markers:
         return LocalEnvironment(
             kind="python_venv",
@@ -332,12 +379,13 @@ def _environment_sort_key(environment: LocalEnvironment) -> str:
 
 
 def _path_identity(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(str(path.resolve(strict=False))))
+    value = path if path.is_absolute() else path.absolute()
+    return os.path.normcase(os.path.normpath(str(value)))
 
 
 def _relative_path(path: Path, base: Path) -> str:
-    resolved_path = path.resolve(strict=False)
-    resolved_base = base.resolve(strict=False)
+    resolved_path = path if path.is_absolute() else path.absolute()
+    resolved_base = base if base.is_absolute() else base.absolute()
     try:
         relative = resolved_path.relative_to(resolved_base)
     except ValueError:

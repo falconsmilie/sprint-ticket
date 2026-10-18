@@ -11,8 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
 
+from .inspection import (
+    InspectionBudget,
+    InspectionPolicy,
+    run_inspection_command,
+    run_inspection_worker,
+)
 from .persistence import CodecError, atomic_write_json, read_json_object, timestamp_now
-from .process_output import run_human_text_command
+from .process_output import decode_human_output
 
 if os.name == "nt":
     import msvcrt
@@ -166,8 +172,9 @@ class RepositoryRunLock:
         if current_state is not None:
             self._current_state = current_state
         if target_repository_path is not None:
+            path = Path(target_repository_path)
             self._target_repository_path = str(
-                Path(target_repository_path).resolve(strict=False)
+                path if path.is_absolute() else path.absolute()
             )
         _write_metadata(self._metadata_file, self.metadata.to_dict())
 
@@ -196,9 +203,24 @@ def acquire_repository_run_lock(
     run_id: str | None,
     current_state: str | None,
     clock: Callable[[], datetime] | None = None,
+    inspection_policy: InspectionPolicy | None = None,
 ) -> RepositoryRunLock:
-    canonical_identity = canonical_repository_identity(target_repository)
-    target_repository_path = str(Path(target_repository).resolve(strict=False))
+    selected_policy = (
+        InspectionPolicy() if inspection_policy is None else inspection_policy
+    )
+    budget = InspectionBudget("repository lock acquisition", selected_policy)
+    resolved_target = run_inspection_worker(
+        _resolve_path,
+        (Path(target_repository),),
+        budget=budget,
+        step="resolve configured repository path",
+    )
+    canonical_identity = canonical_repository_identity(
+        resolved_target,
+        policy=selected_policy,
+        budget=budget,
+    )
+    target_repository_path = str(resolved_target)
     locks_dir = _lock_root()
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_file, metadata_file = _lock_paths(locks_dir, canonical_identity)
@@ -229,11 +251,30 @@ def acquire_repository_run_lock(
         raise
 
 
-def canonical_repository_identity(target_repository: str | Path) -> str:
-    path = Path(target_repository).resolve(strict=False)
-    git_root = _git_working_tree_root(path)
+def canonical_repository_identity(
+    target_repository: str | Path,
+    *,
+    policy: InspectionPolicy | None = None,
+    budget: InspectionBudget | None = None,
+) -> str:
+    selected_policy = InspectionPolicy() if policy is None else policy
+    operation_budget = budget or InspectionBudget(
+        "canonical repository lock identity", selected_policy
+    )
+    path = run_inspection_worker(
+        _resolve_path,
+        (Path(target_repository),),
+        budget=operation_budget,
+        step="resolve configured repository path",
+    )
+    git_root = _git_working_tree_root(path, budget=operation_budget)
     identity_path = path if git_root is None else git_root
-    return os.path.normcase(os.path.realpath(str(identity_path)))
+    return run_inspection_worker(
+        _canonical_identity,
+        (identity_path,),
+        budget=operation_budget,
+        step="canonicalize repository identity",
+    )
 
 
 def active_repository_locks() -> tuple[RepositoryLockMetadata, ...]:
@@ -302,22 +343,49 @@ def _lock_is_currently_held(lock_file: Path) -> bool:
         file_handle.close()
 
 
-def _git_working_tree_root(path: Path) -> Path | None:
-    if not path.exists():
+def _git_working_tree_root(path: Path, *, budget: InspectionBudget) -> Path | None:
+    exists, is_directory = run_inspection_worker(
+        _path_kind,
+        (path,),
+        budget=budget,
+        step="inspect lock identity path",
+    )
+    if not exists:
         return None
-    cwd = path if path.is_dir() else path.parent
+    cwd = path if is_directory else path.parent
     try:
-        result = run_human_text_command(
-            ("git", "rev-parse", "--show-toplevel"), cwd=cwd
+        completed = run_inspection_command(
+            ("git", "rev-parse", "--show-toplevel"),
+            cwd=cwd,
+            budget=budget,
+            step="git rev-parse --show-toplevel",
         )
     except (FileNotFoundError, OSError):
         return None
-    if result.returncode != 0:
+    result_stdout = decode_human_output(completed.stdout)
+    if completed.returncode != 0:
         return None
-    root = result.stdout.strip()
+    root = result_stdout.strip()
     if not root:
         return None
-    return Path(root).resolve(strict=False)
+    return run_inspection_worker(
+        _resolve_path,
+        (Path(root),),
+        budget=budget,
+        step="resolve Git working-tree root",
+    )
+
+
+def _resolve_path(path: Path) -> Path:
+    return path.resolve(strict=False)
+
+
+def _path_kind(path: Path) -> tuple[bool, bool]:
+    return path.exists(), path.is_dir()
+
+
+def _canonical_identity(path: Path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 def _lock_paths(locks_dir: Path, canonical_identity: str) -> tuple[Path, Path]:
