@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,6 +226,142 @@ class RunOwnership:
             return reader(source)
         finally:
             self.validate_descendant(source)
+
+    def read_regular_descendant(
+        self,
+        path: Path | str,
+        *,
+        expected_state: os.stat_result | None = None,
+    ) -> bytes:
+        """Read one stable, unlinked regular file below this owned run.
+
+        The entry is classified without following links, the opened file identity
+        is compared with the directory entry before any bytes are read, and both
+        the file and run-directory identities are revalidated after the read.
+        """
+
+        source = self.validate_descendant(path)
+        try:
+            return _read_stable_regular_file(source, expected_state=expected_state)
+        finally:
+            self.validate_descendant(source)
+
+
+def _read_stable_regular_file(
+    path: Path,
+    *,
+    expected_state: os.stat_result | None,
+) -> bytes:
+    initial = path.lstat()
+    _validate_regular_file(initial, path=path)
+    if expected_state is not None and not _same_entry_state(
+        expected_state,
+        initial,
+    ):
+        raise RunOwnershipError(
+            f"Run record was replaced before it could be read safely: {path}"
+        )
+
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+        _validate_regular_file(opened, path=path)
+        _validate_regular_file(current, path=path)
+        if not (
+            _same_file_identity(initial, opened)
+            and _same_file_identity(opened, current)
+            and _same_file_state(initial, opened)
+            and _same_file_state(opened, current)
+        ):
+            raise RunOwnershipError(
+                f"Run record changed before it could be read safely: {path}"
+            )
+
+        chunks: list[bytes] = []
+        observed = 0
+        while True:
+            chunk = os.read(descriptor, 64 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            observed += len(chunk)
+
+        final = os.fstat(descriptor)
+        final_entry = path.lstat()
+        _validate_regular_file(final, path=path)
+        _validate_regular_file(final_entry, path=path)
+        if not (
+            _same_file_identity(opened, final)
+            and _same_file_identity(final, final_entry)
+            and _same_file_state(opened, final)
+            and _same_file_state(final, final_entry)
+            and _same_entry_state(initial, final_entry)
+            and final.st_size == observed
+        ):
+            raise RunOwnershipError(
+                f"Run record changed while it was being read safely: {path}"
+            )
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _validate_regular_file(details: os.stat_result, *, path: Path) -> None:
+    if (
+        not stat.S_ISREG(details.st_mode)
+        or details.st_nlink != 1
+        or _is_reparse_point(details)
+    ):
+        raise RunOwnershipError(
+            f"Run record must remain an unlinked regular file owned by its run: {path}"
+        )
+
+
+def _is_reparse_point(details: os.stat_result) -> bool:
+    attributes = getattr(details, "st_file_attributes", 0) or 0
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def _same_file_identity(
+    left: os.stat_result,
+    right: os.stat_result,
+) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _same_file_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_mode,
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+    ) == (
+        right.st_mode,
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+    )
+
+
+def _same_entry_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return _same_file_identity(left, right) and (
+        left.st_mode,
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+        left.st_ctime_ns,
+    ) == (
+        right.st_mode,
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+        right.st_ctime_ns,
+    )
 
 
 def validate_unlinked_run_directory(path: Path | str) -> Path:

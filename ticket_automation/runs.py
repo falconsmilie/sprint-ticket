@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,12 @@ from .application.ports.preflight import PreflightResult, ProviderPreflight
 from .config import AppConfig
 from .git import GitCommandError, GitRepository
 from .git_safety import WorkspaceSnapshot, workspace_safety_changes
+from .inspection import (
+    InspectionBudget,
+    InspectionFailure,
+    InspectionPolicy,
+    run_inspection_worker,
+)
 from .models import (
     StopCategory,
     StopReason,
@@ -22,6 +31,7 @@ from .models import (
 from .persistence import (
     CodecError,
     atomic_write_json,
+    decode_json_object,
     exclusive_write_bytes,
     parse_timestamp,
     read_json_object,
@@ -87,6 +97,43 @@ _RUN_RECORD_FIELDS = frozenset(
 
 class RunError(RuntimeError):
     """Raised when a run cannot be created or inspected."""
+
+
+class UnsupportedRunRecordError(RunError):
+    """Raised when a run record declares an unsupported schema."""
+
+
+class RunRecordIdentityError(RunError):
+    """Raised when persisted identity does not match physical run ownership."""
+
+
+class RunInspectionCategory(str, Enum):
+    """Stable machine-readable reason that history inspection is incomplete."""
+
+    INVALID_RECORD = "invalid_record"
+    UNSUPPORTED_SCHEMA = "unsupported_schema"
+    UNSAFE_PATH = "unsafe_path"
+    IDENTITY_MISMATCH = "identity_mismatch"
+    MISSING_RECORD = "missing_record"
+    UNAVAILABLE_ENTRY = "unavailable_entry"
+    ROOT_UNAVAILABLE = "root_unavailable"
+
+
+@dataclass(frozen=True)
+class RunInspectionIssue:
+    entry: str
+    category: RunInspectionCategory
+    explanation: str
+
+
+@dataclass(frozen=True)
+class RunInventory:
+    records: tuple[RunRecord, ...]
+    issues: tuple[RunInspectionIssue, ...]
+
+    @property
+    def complete(self) -> bool:
+        return not self.issues
 
 
 class TicketInputError(RunError):
@@ -520,25 +567,37 @@ def load_owned_run_record(
     return run_dir, record
 
 
-def load_run_record_for_owner(ownership: RunOwnership) -> RunRecord:
+def load_run_record_for_owner(
+    ownership: RunOwnership,
+    *,
+    expected_record_state: os.stat_result | None = None,
+) -> RunRecord:
     """Load a run record after revalidating its stable physical owner."""
 
     if not isinstance(ownership, RunOwnership):
         raise TypeError("ownership must be a RunOwnership.")
     run_dir = ownership.validate()
-    record = ownership.read_descendant(
-        run_dir / RUN_RECORD_FILE,
-        load_run_record,
-    )
+    record_path = run_dir / RUN_RECORD_FILE
+    try:
+        data = decode_json_object(
+            ownership.read_regular_descendant(
+                record_path,
+                expected_state=expected_record_state,
+            ),
+            source=str(record_path),
+        )
+    except CodecError as error:
+        raise RunError(str(error)) from error
+    record = RunRecord.from_dict(data)
     if record.run_id != ownership.run_id:
-        raise RunError(
+        raise RunRecordIdentityError(
             "Run record identity does not match its owning directory: "
             f"expected {ownership.run_id!r}, found {record.run_id!r}."
         )
     expected_ticket = run_dir / RUN_TICKET_FILE
     ticket_copy = Path(record.run_ticket_copy_path)
     if not ticket_copy.is_absolute() or ticket_copy != expected_ticket:
-        raise RunError(
+        raise RunRecordIdentityError(
             "Run record ticket path does not match its owning run directory."
         )
     ownership.validate()
@@ -580,50 +639,444 @@ def save_baseline_record(record: BaselineRecord, path: Path | str) -> None:
     atomic_write_json(Path(path), record.to_dict())
 
 
-def list_run_records(runs_dir: Path | str) -> tuple[RunRecord, ...]:
-    requested_root = Path(runs_dir)
-    if not requested_root.exists():
-        return ()
+@dataclass(frozen=True)
+class _RunEntrySnapshot:
+    name: str
+    details: os.stat_result | None
+    error: str | None = None
+
+
+_ISSUE_EXPLANATION_LIMIT = 512
+
+
+def list_run_records(
+    runs_dir: Path | str,
+    *,
+    inspection_policy: InspectionPolicy | None = None,
+) -> RunInventory:
+    """Return trusted run records and isolated history-inspection issues."""
+
+    selected_policy = (
+        InspectionPolicy() if inspection_policy is None else inspection_policy
+    )
+    budget = InspectionBudget("run history inventory", selected_policy)
     try:
-        root = requested_root.resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise RunError(
-            f"Could not inspect the runs directory safely: {error}"
-        ) from error
-    if not root.is_dir():
-        return ()
+        return run_inspection_worker(
+            _list_run_records_local,
+            (Path(runs_dir),),
+            budget=budget,
+            step="inspect configured runs directory",
+        )
+    except (InspectionFailure, OSError) as error:
+        return RunInventory(
+            records=(),
+            issues=(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    f"The runs directory could not be inspected completely: {error}",
+                ),
+            ),
+        )
+
+
+def _list_run_records_local(requested_root: Path) -> RunInventory:
+    root, root_identity, binding_issue = _bind_runs_root(requested_root)
+    if binding_issue is not None:
+        return RunInventory(records=(), issues=(binding_issue,))
+    if root is None or root_identity is None:
+        return RunInventory(records=(), issues=())
+
+    snapshots: list[_RunEntrySnapshot] = []
+    issues: list[RunInspectionIssue] = []
+    try:
+        scanner = os.scandir(root)
+    except OSError as error:
+        return RunInventory(
+            records=(),
+            issues=(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    f"The runs directory could not be enumerated: {error}",
+                ),
+            ),
+        )
+    try:
+        while True:
+            try:
+                entry = next(scanner)
+            except StopIteration:
+                break
+            except OSError as error:
+                issues.append(
+                    _run_issue(
+                        ".",
+                        RunInspectionCategory.ROOT_UNAVAILABLE,
+                        f"Runs-directory enumeration stopped early: {error}",
+                    )
+                )
+                break
+            try:
+                details = (root / entry.name).lstat()
+            except (OSError, RuntimeError) as error:
+                snapshots.append(_RunEntrySnapshot(entry.name, None, str(error)))
+            else:
+                snapshots.append(_RunEntrySnapshot(entry.name, details))
+    finally:
+        try:
+            scanner.close()
+        except OSError as error:
+            issues.append(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    f"Runs-directory enumeration cleanup failed: {error}",
+                )
+            )
+
+    if not _runs_root_matches(requested_root, root, root_identity):
+        return RunInventory(
+            records=(),
+            issues=(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    "The runs directory changed physical identity during enumeration.",
+                ),
+            ),
+        )
 
     records: list[RunRecord] = []
-    try:
-        entries = sorted(root.iterdir())
-    except OSError as error:
-        raise RunError(
-            f"Could not inspect the runs directory safely: {error}"
-        ) from error
-    for entry in entries:
-        if not entry.is_dir():
-            continue
-        if not (entry / RUN_RECORD_FILE).is_file():
-            continue
-        _, record = load_owned_run_record(root, entry.name)
-        records.append(record)
-    return tuple(
-        sorted(
-            records,
-            key=lambda record: (record.updated_timestamp, record.run_id),
-            reverse=True,
+    for snapshot in snapshots:
+        if not _runs_root_matches(requested_root, root, root_identity):
+            issues.append(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    "The runs directory changed physical identity during inspection.",
+                )
+            )
+            break
+        record, issue = _inspect_run_candidate(root, snapshot)
+        if not _runs_root_matches(requested_root, root, root_identity):
+            issues.append(
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    "The runs directory changed physical identity during inspection.",
+                )
+            )
+            break
+        if record is not None:
+            records.append(record)
+        if issue is not None:
+            issues.append(issue)
+
+    if _runs_root_matches(requested_root, root, root_identity) is False and not any(
+        issue.entry == "." for issue in issues
+    ):
+        issues.append(
+            _run_issue(
+                ".",
+                RunInspectionCategory.ROOT_UNAVAILABLE,
+                "The runs directory changed physical identity during inspection.",
+            )
         )
+
+    return RunInventory(
+        records=tuple(
+            sorted(
+                records,
+                key=lambda record: (record.updated_timestamp, record.run_id),
+                reverse=True,
+            )
+        ),
+        issues=tuple(
+            sorted(
+                issues,
+                key=lambda issue: (
+                    issue.entry,
+                    issue.category.value,
+                    issue.explanation,
+                ),
+            )
+        ),
     )
 
 
+def _bind_runs_root(
+    requested_root: Path,
+) -> tuple[Path | None, tuple[int, int] | None, RunInspectionIssue | None]:
+    try:
+        root = requested_root.resolve(strict=True)
+    except FileNotFoundError:
+        try:
+            requested_root.lstat()
+        except FileNotFoundError:
+            return None, None, None
+        except OSError as error:
+            return (
+                None,
+                None,
+                _run_issue(
+                    ".",
+                    RunInspectionCategory.ROOT_UNAVAILABLE,
+                    f"The runs directory could not be classified: {error}",
+                ),
+            )
+        return (
+            None,
+            None,
+            _run_issue(
+                ".",
+                RunInspectionCategory.ROOT_UNAVAILABLE,
+                "The configured runs-directory entry does not resolve to an available directory.",
+            ),
+        )
+    except (OSError, RuntimeError) as error:
+        return (
+            None,
+            None,
+            _run_issue(
+                ".",
+                RunInspectionCategory.ROOT_UNAVAILABLE,
+                f"The runs directory could not be resolved safely: {error}",
+            ),
+        )
+    try:
+        details = root.stat()
+    except OSError as error:
+        return (
+            None,
+            None,
+            _run_issue(
+                ".",
+                RunInspectionCategory.ROOT_UNAVAILABLE,
+                f"The runs directory could not be inspected: {error}",
+            ),
+        )
+    if not stat.S_ISDIR(details.st_mode) or _is_reparse_point(details):
+        return (
+            None,
+            None,
+            _run_issue(
+                ".",
+                RunInspectionCategory.ROOT_UNAVAILABLE,
+                "The configured runs root is not an inspectable directory.",
+            ),
+        )
+    return root, (details.st_dev, details.st_ino), None
+
+
+def _runs_root_matches(
+    requested_root: Path,
+    root: Path,
+    identity: tuple[int, int],
+) -> bool:
+    try:
+        current_root = requested_root.resolve(strict=True)
+        details = root.stat()
+    except (FileNotFoundError, OSError, RuntimeError):
+        return False
+    return (
+        current_root == root
+        and stat.S_ISDIR(details.st_mode)
+        and not _is_reparse_point(details)
+        and (details.st_dev, details.st_ino) == identity
+    )
+
+
+def _inspect_run_candidate(
+    root: Path,
+    snapshot: _RunEntrySnapshot,
+) -> tuple[RunRecord | None, RunInspectionIssue | None]:
+    name = snapshot.name
+    if snapshot.error is not None:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNAVAILABLE_ENTRY,
+            f"The directory entry could not be classified: {snapshot.error}",
+        )
+    assert snapshot.details is not None
+    initial = snapshot.details
+    if _is_reparse_point(initial) or stat.S_ISLNK(initial.st_mode):
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNSAFE_PATH,
+            "The entry is linked or a reparse point; its target was not inspected.",
+        )
+    if not stat.S_ISDIR(initial.st_mode):
+        return None, None
+    try:
+        validate_run_id(name)
+    except ValueError as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNSAFE_PATH,
+            f"The candidate name is not a safe run identifier: {error}",
+        )
+
+    candidate = root / name
+    try:
+        current = candidate.lstat()
+    except (OSError, RuntimeError) as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNAVAILABLE_ENTRY,
+            f"The candidate disappeared or became unavailable: {error}",
+        )
+    if not _same_entry_state(initial, current):
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNAVAILABLE_ENTRY,
+            "The candidate changed physical identity before it could be inspected.",
+        )
+
+    try:
+        ownership = RunOwnership.acquire(root, name)
+    except (RunOwnershipError, ValueError) as error:
+        category = _ownership_failure_category(candidate, initial)
+        return None, _run_issue(
+            name,
+            category,
+            f"The candidate ownership check failed: {error}",
+        )
+
+    record_path = ownership.run_dir / RUN_RECORD_FILE
+    try:
+        record_details = record_path.lstat()
+    except FileNotFoundError:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.MISSING_RECORD,
+            "The candidate directory has no run.json record.",
+        )
+    except (OSError, RuntimeError) as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNAVAILABLE_ENTRY,
+            f"The run.json entry could not be inspected: {error}",
+        )
+    if (
+        _is_reparse_point(record_details)
+        or not stat.S_ISREG(record_details.st_mode)
+        or record_details.st_nlink != 1
+    ):
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNSAFE_PATH,
+            "run.json is linked, a reparse point, or not a singly linked regular file; "
+            "it was not read.",
+        )
+
+    try:
+        record = load_run_record_for_owner(
+            ownership,
+            expected_record_state=record_details,
+        )
+    except UnsupportedRunRecordError as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNSUPPORTED_SCHEMA,
+            f"The run record uses an unsupported schema and was preserved: {error}",
+        )
+    except RunRecordIdentityError as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.IDENTITY_MISMATCH,
+            f"The persisted run identity does not match its owner: {error}",
+        )
+    except RunOwnershipError as error:
+        return None, _run_issue(
+            name,
+            _ownership_failure_category(candidate, initial),
+            f"The owned run record could not be read safely: {error}",
+        )
+    except (FileNotFoundError, OSError) as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.UNAVAILABLE_ENTRY,
+            f"The run record disappeared or could not be read: {error}",
+        )
+    except RunError as error:
+        return None, _run_issue(
+            name,
+            RunInspectionCategory.INVALID_RECORD,
+            f"The run record is malformed or invalid: {error}",
+        )
+    return record, None
+
+
+def _ownership_failure_category(
+    candidate: Path,
+    initial: os.stat_result,
+) -> RunInspectionCategory:
+    try:
+        current = candidate.lstat()
+    except (OSError, RuntimeError):
+        return RunInspectionCategory.UNAVAILABLE_ENTRY
+    if _is_reparse_point(current) or stat.S_ISLNK(current.st_mode):
+        return RunInspectionCategory.UNSAFE_PATH
+    if not _same_entry_state(initial, current):
+        return RunInspectionCategory.UNAVAILABLE_ENTRY
+    return RunInspectionCategory.UNSAFE_PATH
+
+
+def _is_reparse_point(details: os.stat_result) -> bool:
+    attributes = getattr(details, "st_file_attributes", 0) or 0
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def _same_entry_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev,
+        left.st_ino,
+        left.st_mode,
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+        left.st_ctime_ns,
+    ) == (
+        right.st_dev,
+        right.st_ino,
+        right.st_mode,
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+        right.st_ctime_ns,
+    )
+
+
+def _run_issue(
+    entry: str,
+    category: RunInspectionCategory,
+    explanation: str,
+) -> RunInspectionIssue:
+    bounded = explanation.strip()
+    if len(bounded) > _ISSUE_EXPLANATION_LIMIT:
+        bounded = bounded[: _ISSUE_EXPLANATION_LIMIT - 3] + "..."
+    return RunInspectionIssue(entry=entry, category=category, explanation=bounded)
+
+
 def format_status(
-    records: tuple[RunRecord, ...],
+    inventory: RunInventory,
     *,
     runs_dir: Path | str,
     active_ownerships: tuple[object, ...] = (),
+    active_ownership_issues: tuple[object, ...] = (),
 ) -> str:
-    if not records:
-        rows = [f"No runs found in {Path(runs_dir)}."]
+    records = inventory.records
+    if not records and inventory.complete:
+        rows = [f"No runs found in {_display_text(Path(runs_dir))}."]
+    elif not records:
+        rows = [
+            (
+                "No valid run records could be inspected in "
+                f"{_display_text(Path(runs_dir))}."
+            )
+        ]
     else:
         header = (
             f"{'Run ID':<36} {'Ticket ID':<16} {'State':<16} {'Branch':<24} "
@@ -631,31 +1084,72 @@ def format_status(
         )
         rows = [header]
         for record in records:
-            reason = record.terminal_reason or ""
+            run_id = _display_text(record.run_id)
+            ticket_id = _display_text(record.ticket_id)
+            state = _display_text(record.state.value)
+            branch = _display_text(record.starting_branch)
+            updated = _display_text(record.updated_timestamp)
+            reason = _display_text(record.terminal_reason or "")
             correction_round = (
                 f"{record.current_correction_round}/{record.max_correction_rounds}"
             )
             rows.append(
-                f"{record.run_id:<36} {record.ticket_id:<16} "
-                f"{record.state.value:<16} {record.starting_branch:<24} "
+                f"{run_id:<36} {ticket_id:<16} "
+                f"{state:<16} {branch:<24} "
                 f"{correction_round:<9} "
-                f"{record.current_review_round:<8} {record.updated_timestamp:<20} "
+                f"{record.current_review_round:<8} {updated:<20} "
                 f"{reason}"
             )
+    if inventory.issues:
+        rows.extend(
+            [
+                "",
+                "Run history inspection is incomplete; valid rows above remain trusted.",
+                "Inspection issues",
+            ]
+        )
+        for issue in inventory.issues:
+            rows.append(
+                f"  [{issue.category.value}] {_display_text(issue.entry)}: "
+                f"{_display_text(issue.explanation)}"
+            )
     if active_ownerships:
-        rows.extend(["", "Active repository ownership"])
+        rows.extend(["", "Active repository ownership (confirmed by OS lock)"])
         for ownership in active_ownerships:
-            run_id = _ownership_value(ownership, "run_id") or "<unknown>"
-            state = _ownership_value(ownership, "current_state") or "<unknown>"
-            target = (
+            run_id = _display_text(_ownership_value(ownership, "run_id") or "<unknown>")
+            state = _display_text(
+                _ownership_value(ownership, "current_state") or "<unknown>"
+            )
+            target = _display_text(
                 _ownership_value(ownership, "target_repository_path") or "<unknown>"
             )
-            owner_pid = _ownership_value(ownership, "owner_pid") or "<unknown>"
-            owner_host = _ownership_value(ownership, "owner_hostname") or "<unknown>"
-            acquired = _ownership_value(ownership, "acquired_timestamp") or "<unknown>"
+            owner_pid = _display_text(
+                _ownership_value(ownership, "owner_pid") or "<unknown>"
+            )
+            owner_host = _display_text(
+                _ownership_value(ownership, "owner_hostname") or "<unknown>"
+            )
+            acquired = _display_text(
+                _ownership_value(ownership, "acquired_timestamp") or "<unknown>"
+            )
             rows.append(
                 f"  {run_id}: {state} owns {target} "
                 f"({owner_host} pid {owner_pid}, acquired {acquired})"
+            )
+    if active_ownership_issues:
+        rows.extend(
+            [
+                "",
+                "Active repository ownership is unknown or incomplete.",
+                "Active ownership inspection issues",
+            ]
+        )
+        for issue in active_ownership_issues:
+            entry = _ownership_value(issue, "entry") or "."
+            explanation = _ownership_value(issue, "explanation") or str(issue)
+            rows.append(
+                f"  {_display_text(entry)}: "
+                f"{_display_text(str(explanation)[:_ISSUE_EXPLANATION_LIMIT])}"
             )
     return "\n".join(rows)
 
@@ -664,6 +1158,26 @@ def _ownership_value(ownership: object, key: str) -> object:
     if isinstance(ownership, Mapping):
         return ownership.get(key)
     return getattr(ownership, key, None)
+
+
+def _display_text(value: object) -> str:
+    text = str(value)
+    escaped: list[str] = []
+    for character in text:
+        codepoint = ord(character)
+        if character == "\n":
+            escaped.append("\\n")
+        elif character == "\r":
+            escaped.append("\\r")
+        elif character == "\t":
+            escaped.append("\\t")
+        elif codepoint < 32 or 127 <= codepoint < 160:
+            escaped.append(
+                f"\\x{codepoint:02x}" if codepoint <= 0xFF else f"\\u{codepoint:04x}"
+            )
+        else:
+            escaped.append(character)
+    return "".join(escaped)
 
 
 def _run_id_prefix(timestamp: str) -> str:
@@ -843,7 +1357,7 @@ def _workflow_state(value: str, *, key: str) -> WorkflowState:
 def _require_run_schema_version(data: dict[str, Any]) -> int:
     value = _require_int(data, "schema_version")
     if value != RUN_SCHEMA_VERSION:
-        raise RunError(
+        raise UnsupportedRunRecordError(
             "Unsupported run record schema version: "
             f"{value}; expected {RUN_SCHEMA_VERSION}. Start a new run."
         )
@@ -909,11 +1423,16 @@ __all__ = [
     "BaselineRecord",
     "RunCreationResult",
     "RunError",
+    "RunInspectionCategory",
+    "RunInspectionIssue",
+    "RunInventory",
     "RunOwnership",
     "RunOwnershipError",
     "RunPreflightError",
     "RunRecord",
+    "RunRecordIdentityError",
     "TicketInputError",
+    "UnsupportedRunRecordError",
     "create_run_snapshot",
     "format_status",
     "list_run_records",

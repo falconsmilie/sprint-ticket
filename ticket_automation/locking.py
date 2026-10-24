@@ -4,6 +4,7 @@ import errno
 import hashlib
 import os
 import socket
+import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -13,11 +14,18 @@ from typing import Any, Self
 
 from .inspection import (
     InspectionBudget,
+    InspectionFailure,
     InspectionPolicy,
     run_inspection_command,
     run_inspection_worker,
 )
-from .persistence import CodecError, atomic_write_json, read_json_object, timestamp_now
+from .persistence import (
+    CodecError,
+    atomic_write_json,
+    decode_json_object,
+    read_json_object,
+    timestamp_now,
+)
 from .process_output import decode_human_output
 
 if os.name == "nt":
@@ -31,6 +39,8 @@ LOCK_METADATA_FORMAT = "ticket_automation.repository_lock"
 LOCK_METADATA_SCHEMA_VERSION = 1
 PENDING_RUN_ID = "<pending>"
 _LOCK_ROOT_ENV = "_TICKET_AUTOMATION_LOCK_ROOT"
+_MAX_LOCK_METADATA_BYTES = 64 * 1024
+_LOCK_ISSUE_EXPLANATION_LIMIT = 512
 
 
 class RepositoryLockError(RuntimeError):
@@ -115,6 +125,29 @@ class RepositoryLockMetadata:
             lock_file=lock_file,
             metadata_file=metadata_file,
         )
+
+
+@dataclass(frozen=True)
+class RepositoryLockInspectionIssue:
+    entry: str
+    explanation: str
+
+
+@dataclass(frozen=True)
+class RepositoryLockInventory:
+    active_locks: tuple[RepositoryLockMetadata, ...]
+    issues: tuple[RepositoryLockInspectionIssue, ...]
+
+    @property
+    def complete(self) -> bool:
+        return not self.issues
+
+
+@dataclass(frozen=True)
+class _LockMetadataEntrySnapshot:
+    name: str
+    details: os.stat_result | None
+    error: str | None = None
 
 
 class RepositoryRunLock:
@@ -278,19 +311,257 @@ def canonical_repository_identity(
 
 
 def active_repository_locks() -> tuple[RepositoryLockMetadata, ...]:
-    locks_dir = _lock_root()
-    if not locks_dir.is_dir():
-        return ()
+    inventory = _inspect_active_repository_locks_local(_lock_root())
+    if inventory.issues:
+        details = "; ".join(
+            f"{issue.entry}: {issue.explanation}" for issue in inventory.issues
+        )
+        raise RepositoryLockError(
+            f"Could not inspect active repository ownership completely: {details}"
+        )
+    return inventory.active_locks
+
+
+def inspect_active_repository_locks(
+    *,
+    inspection_policy: InspectionPolicy | None = None,
+) -> RepositoryLockInventory:
+    """Inspect confirmed OS locks without creating or rewriting lock evidence."""
+
+    selected_policy = (
+        InspectionPolicy() if inspection_policy is None else inspection_policy
+    )
+    budget = InspectionBudget("active repository ownership", selected_policy)
+    try:
+        return run_inspection_worker(
+            _inspect_active_repository_locks_local,
+            (_lock_root(),),
+            budget=budget,
+            step="inspect repository lock directory",
+        )
+    except (InspectionFailure, OSError) as error:
+        return RepositoryLockInventory(
+            active_locks=(),
+            issues=(
+                _lock_issue(".", f"Lock ownership could not be inspected: {error}"),
+            ),
+        )
+
+
+def _inspect_active_repository_locks_local(
+    requested_root: Path,
+) -> RepositoryLockInventory:
+    try:
+        locks_dir = requested_root.resolve(strict=True)
+    except FileNotFoundError:
+        try:
+            requested_root.lstat()
+        except FileNotFoundError:
+            return RepositoryLockInventory(active_locks=(), issues=())
+        except OSError as error:
+            return _lock_root_failure(f"Lock directory is unavailable: {error}")
+        return _lock_root_failure(
+            "The configured lock-directory entry has no available target."
+        )
+    except (OSError, RuntimeError) as error:
+        return _lock_root_failure(f"Lock directory could not be resolved: {error}")
+    try:
+        root_details = locks_dir.stat()
+    except OSError as error:
+        return _lock_root_failure(f"Lock directory could not be inspected: {error}")
+    if not stat.S_ISDIR(root_details.st_mode) or _is_reparse_point(root_details):
+        return _lock_root_failure("The configured lock root is not a directory.")
+    root_identity = (root_details.st_dev, root_details.st_ino)
+
+    try:
+        scanner = os.scandir(locks_dir)
+    except OSError as error:
+        return _lock_root_failure(f"Lock directory could not be enumerated: {error}")
+    entries: list[_LockMetadataEntrySnapshot] = []
+    issues: list[RepositoryLockInspectionIssue] = []
+    try:
+        while True:
+            try:
+                entry = next(scanner)
+            except StopIteration:
+                break
+            except OSError as error:
+                issues.append(
+                    _lock_issue(
+                        ".",
+                        f"Lock-directory enumeration stopped early: {error}",
+                    )
+                )
+                break
+            if not entry.name.endswith(".json"):
+                continue
+            try:
+                details = (locks_dir / entry.name).lstat()
+            except (OSError, RuntimeError) as error:
+                entries.append(_LockMetadataEntrySnapshot(entry.name, None, str(error)))
+            else:
+                entries.append(_LockMetadataEntrySnapshot(entry.name, details))
+    finally:
+        try:
+            scanner.close()
+        except OSError as error:
+            issues.append(
+                _lock_issue(".", f"Lock-directory enumeration cleanup failed: {error}")
+            )
+    if not _lock_root_matches(requested_root, locks_dir, root_identity):
+        return _lock_root_failure(
+            "The lock directory changed physical identity during enumeration."
+        )
 
     active: list[RepositoryLockMetadata] = []
-    for metadata_file in sorted(locks_dir.glob("*.json")):
-        lock_file = metadata_file.with_suffix(".lock")
-        metadata = _read_metadata(metadata_file, lock_file=lock_file)
-        if metadata is None or not lock_file.is_file():
+    for snapshot in sorted(entries, key=lambda item: item.name):
+        name = snapshot.name
+        if not _lock_root_matches(requested_root, locks_dir, root_identity):
+            issues.append(
+                _lock_issue(
+                    ".",
+                    "The lock directory changed physical identity during inspection.",
+                )
+            )
+            break
+        if snapshot.error is not None:
+            issues.append(
+                _lock_issue(
+                    name,
+                    f"Lock metadata could not be classified: {snapshot.error}",
+                )
+            )
             continue
-        if _lock_is_currently_held(lock_file):
+        assert snapshot.details is not None
+        metadata_details = snapshot.details
+        metadata_file = locks_dir / name
+        lock_file = metadata_file.with_suffix(".lock")
+        if not _is_owned_regular_file(metadata_details):
+            issues.append(
+                _lock_issue(
+                    name,
+                    "Lock metadata is linked, a reparse point, or not a singly "
+                    "linked regular file.",
+                )
+            )
+            continue
+        try:
+            data = decode_json_object(
+                _read_stable_regular_bytes(
+                    metadata_file,
+                    expected_state=metadata_details,
+                    maximum_bytes=_MAX_LOCK_METADATA_BYTES,
+                ),
+                source=str(metadata_file),
+            )
+        except (CodecError, OSError, ValueError) as error:
+            issues.append(
+                _lock_issue(name, f"Lock metadata could not be read safely: {error}")
+            )
+            continue
+        metadata = RepositoryLockMetadata.from_dict(
+            data,
+            lock_file=lock_file,
+            metadata_file=metadata_file,
+        )
+        if metadata is None:
+            issues.append(
+                _lock_issue(
+                    name, "Lock metadata is invalid or uses an unsupported schema."
+                )
+            )
+            continue
+        try:
+            lock_details = lock_file.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            issues.append(
+                _lock_issue(
+                    lock_file.name, f"Lock evidence could not be inspected: {error}"
+                )
+            )
+            continue
+        if not _is_owned_regular_file(lock_details) or lock_details.st_size < 1:
+            issues.append(
+                _lock_issue(
+                    lock_file.name,
+                    "Lock evidence is linked, empty, or not a singly linked regular "
+                    "file.",
+                )
+            )
+            continue
+        try:
+            held = _lock_is_currently_held(
+                lock_file,
+                expected_state=lock_details,
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            issues.append(
+                _lock_issue(
+                    lock_file.name, f"The OS lock could not be tested safely: {error}"
+                )
+            )
+            continue
+        if held:
             active.append(metadata)
-    return tuple(active)
+
+    if not _lock_root_matches(requested_root, locks_dir, root_identity) and not any(
+        issue.entry == "." for issue in issues
+    ):
+        issues.append(
+            _lock_issue(
+                ".", "The lock directory changed physical identity during inspection."
+            )
+        )
+    return RepositoryLockInventory(
+        active_locks=tuple(
+            sorted(
+                active,
+                key=lambda metadata: (
+                    metadata.canonical_repository_identity,
+                    metadata.run_id,
+                ),
+            )
+        ),
+        issues=tuple(
+            sorted(issues, key=lambda issue: (issue.entry, issue.explanation))
+        ),
+    )
+
+
+def _lock_root_failure(explanation: str) -> RepositoryLockInventory:
+    return RepositoryLockInventory(
+        active_locks=(),
+        issues=(_lock_issue(".", explanation),),
+    )
+
+
+def _lock_issue(entry: str, explanation: str) -> RepositoryLockInspectionIssue:
+    bounded = explanation.strip()
+    if len(bounded) > _LOCK_ISSUE_EXPLANATION_LIMIT:
+        bounded = bounded[: _LOCK_ISSUE_EXPLANATION_LIMIT - 3] + "..."
+    return RepositoryLockInspectionIssue(entry=entry, explanation=bounded)
+
+
+def _lock_root_matches(
+    requested_root: Path,
+    locks_dir: Path,
+    identity: tuple[int, int],
+) -> bool:
+    try:
+        current = requested_root.resolve(strict=True)
+        details = locks_dir.stat()
+    except (FileNotFoundError, OSError, RuntimeError):
+        return False
+    return (
+        current == locks_dir
+        and stat.S_ISDIR(details.st_mode)
+        and not _is_reparse_point(details)
+        and (details.st_dev, details.st_ino) == identity
+    )
 
 
 def _open_lock_file(lock_file: Path) -> Any:
@@ -332,15 +603,178 @@ def _unlock_file(file_handle: Any) -> None:
         fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
 
 
-def _lock_is_currently_held(lock_file: Path) -> bool:
-    file_handle = _open_lock_file(lock_file)
+def _lock_is_currently_held(
+    lock_file: Path,
+    *,
+    expected_state: os.stat_result | None = None,
+) -> bool:
+    initial = lock_file.lstat()
+    if expected_state is not None and not _same_entry_state(
+        expected_state,
+        initial,
+    ):
+        raise OSError("Lock evidence changed before the OS lock could be tested.")
+    if not _is_owned_regular_file(initial) or initial.st_size < 1:
+        raise OSError("Lock evidence is not a non-empty owned regular file.")
+    flags = os.O_RDWR
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    descriptor = os.open(lock_file, flags)
+    file_handle = os.fdopen(descriptor, "r+b")
     try:
+        opened = os.fstat(file_handle.fileno())
+        current = lock_file.lstat()
+        if not (
+            _is_owned_regular_file(opened)
+            and _is_owned_regular_file(current)
+            and _same_file_identity(initial, opened)
+            and _same_file_identity(opened, current)
+            and _same_file_state(initial, opened)
+            and _same_file_state(opened, current)
+            and _same_entry_state(initial, current)
+        ):
+            raise OSError("Lock evidence changed before the OS lock could be tested.")
         if _try_lock_file(file_handle):
             _unlock_file(file_handle)
-            return False
-        return True
+            held = False
+        else:
+            held = True
+        final = os.fstat(file_handle.fileno())
+        final_entry = lock_file.lstat()
+        if not (
+            _same_file_identity(opened, final)
+            and _same_file_identity(final, final_entry)
+            and _same_file_state(opened, final)
+            and _same_file_state(final, final_entry)
+            and _same_entry_state(initial, final_entry)
+        ):
+            raise OSError("Lock evidence changed while the OS lock was tested.")
+        return held
     finally:
         file_handle.close()
+
+
+def _read_stable_regular_bytes(
+    path: Path,
+    *,
+    expected_state: os.stat_result,
+    maximum_bytes: int,
+) -> bytes:
+    initial = path.lstat()
+    if not _same_entry_state(expected_state, initial):
+        raise OSError("Filesystem entry changed before it could be read.")
+    _validate_owned_regular_file(initial, maximum_bytes=maximum_bytes)
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+        _validate_owned_regular_file(opened, maximum_bytes=maximum_bytes)
+        _validate_owned_regular_file(current, maximum_bytes=maximum_bytes)
+        if not (
+            _same_file_identity(initial, opened)
+            and _same_file_identity(opened, current)
+            and _same_file_state(initial, opened)
+            and _same_file_state(opened, current)
+            and _same_entry_state(initial, current)
+        ):
+            raise OSError("Filesystem entry changed before it could be read.")
+        chunks: list[bytes] = []
+        observed = 0
+        while True:
+            chunk = os.read(descriptor, min(64 * 1024, maximum_bytes - observed + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            observed += len(chunk)
+            if observed > maximum_bytes:
+                raise OSError(
+                    f"Filesystem entry exceeds the {maximum_bytes}-byte limit."
+                )
+        final = os.fstat(descriptor)
+        final_entry = path.lstat()
+        _validate_owned_regular_file(final, maximum_bytes=maximum_bytes)
+        _validate_owned_regular_file(final_entry, maximum_bytes=maximum_bytes)
+        if not (
+            _same_file_identity(opened, final)
+            and _same_file_identity(final, final_entry)
+            and _same_file_state(opened, final)
+            and _same_file_state(final, final_entry)
+            and _same_entry_state(initial, final_entry)
+            and final.st_size == observed
+        ):
+            raise OSError("Filesystem entry changed while it was being read.")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _validate_owned_regular_file(
+    details: os.stat_result,
+    *,
+    maximum_bytes: int,
+) -> None:
+    if not _is_owned_regular_file(details):
+        raise OSError(
+            "Filesystem entry is linked, a reparse point, or not a singly linked "
+            "regular file."
+        )
+    if details.st_size > maximum_bytes:
+        raise OSError(f"Filesystem entry exceeds the {maximum_bytes}-byte limit.")
+
+
+def _is_owned_regular_file(details: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(details.st_mode)
+        and details.st_nlink == 1
+        and not _is_reparse_point(details)
+    )
+
+
+def _is_reparse_point(details: os.stat_result) -> bool:
+    attributes = getattr(details, "st_file_attributes", 0) or 0
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def _same_entry_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev,
+        left.st_ino,
+        left.st_mode,
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+        left.st_ctime_ns,
+    ) == (
+        right.st_dev,
+        right.st_ino,
+        right.st_mode,
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+        right.st_ctime_ns,
+    )
+
+
+def _same_file_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _same_file_state(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_mode,
+        left.st_nlink,
+        left.st_size,
+        left.st_mtime_ns,
+    ) == (
+        right.st_mode,
+        right.st_nlink,
+        right.st_size,
+        right.st_mtime_ns,
+    )
 
 
 def _git_working_tree_root(path: Path, *, budget: InspectionBudget) -> Path | None:
@@ -457,6 +891,9 @@ def _format_lock_error(
 
 __all__ = [
     "RepositoryLockError",
+    "RepositoryLockInspectionIssue",
+    "RepositoryLockInventory",
     "acquire_repository_run_lock",
     "active_repository_locks",
+    "inspect_active_repository_locks",
 ]

@@ -15,7 +15,7 @@ from .config import (
     load_config,
 )
 from .inspection import InspectionFailure
-from .locking import RepositoryLockError, active_repository_locks
+from .locking import RepositoryLockError, inspect_active_repository_locks
 from .preflight import format_preflight_result, run_preflight
 from .presentation.lifecycle import format_lifecycle_result
 from .presentation.reporting import FilesystemTerminalReportPublisher
@@ -73,7 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_parser = subparsers.add_parser(
         "status",
-        help="List known ticket automation runs.",
+        help=(
+            "List validated runs and confirmed active ownership, including "
+            "inspection issues."
+        ),
     )
     status_parser.set_defaults(handler=_handle_status)
 
@@ -158,19 +161,17 @@ def _handle_run(args: argparse.Namespace) -> int:
 
 def _handle_status(args: argparse.Namespace) -> int:
     runs_dir = args.config_dir / RUNS_DIR_NAME
-    try:
-        records = list_run_records(runs_dir)
-    except RunError as error:
-        print(f"Run error: {error}", file=sys.stderr)
-        return 1
+    inventory = list_run_records(runs_dir)
+    ownership = inspect_active_repository_locks()
     print(
         format_status(
-            records,
+            inventory,
             runs_dir=runs_dir,
-            active_ownerships=active_repository_locks(),
+            active_ownerships=ownership.active_locks,
+            active_ownership_issues=ownership.issues,
         )
     )
-    return 0
+    return 0 if inventory.complete and ownership.complete else 1
 
 
 def _handle_resume(args: argparse.Namespace) -> int:

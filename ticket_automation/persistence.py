@@ -265,16 +265,37 @@ def _exclusive_write_payload(
 def read_json(path: Path | str) -> JsonValue:
     source = Path(path)
     try:
-        value = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        serialized = source.read_bytes()
+    except OSError as error:
         raise CodecError(f"Could not read JSON {source}: {error}") from error
-    return _require_json_value(value, source=str(source))
+    return decode_json(serialized, source=str(source))
+
+
+def decode_json(serialized: bytes | str, *, source: str) -> JsonValue:
+    """Decode an already captured JSON value with the persistence codec rules."""
+
+    try:
+        if isinstance(serialized, bytes):
+            serialized = serialized.decode("utf-8")
+        value = json.loads(serialized)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CodecError(f"Could not read JSON {source}: {error}") from error
+    return _require_json_value(value, source=source)
 
 
 def read_json_object(path: Path | str) -> JsonObject:
     value = read_json(path)
     if not isinstance(value, dict):
         raise CodecError(f"JSON record must be an object: {Path(path)}")
+    return value
+
+
+def decode_json_object(serialized: bytes | str, *, source: str) -> JsonObject:
+    """Decode an already captured JSON object with the persistence codec rules."""
+
+    value = decode_json(serialized, source=source)
+    if not isinstance(value, dict):
+        raise CodecError(f"JSON record must be an object: {source}")
     return value
 
 
@@ -343,6 +364,8 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
+    "decode_json",
+    "decode_json_object",
     "exclusive_write_bytes",
     "exclusive_write_text",
     "format_timestamp",

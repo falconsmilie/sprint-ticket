@@ -32,6 +32,7 @@ from ticket_automation.runs import (
     RUN_RECORD_FORMAT,
     RUN_SCHEMA_VERSION,
     RunError,
+    RunInspectionCategory,
     RunPreflightError,
     RunRecord,
     TicketInputError,
@@ -77,8 +78,11 @@ def test_run_directory_resolution_and_listing_reject_a_linked_run(
     try:
         with pytest.raises(RunError, match="direct, non-linked child"):
             resolve_run_directory(runs_dir, linked.name)
-        with pytest.raises(RunError, match="direct, non-linked child"):
-            list_run_records(runs_dir)
+        inventory = list_run_records(runs_dir)
+        assert inventory.records == ()
+        assert len(inventory.issues) == 1
+        assert inventory.issues[0].entry == linked.name
+        assert inventory.issues[0].category is RunInspectionCategory.UNSAFE_PATH
     finally:
         remove_directory_link(linked)
 
@@ -996,7 +1000,9 @@ def test_snapshot_persistence_failure_does_not_leave_listed_partial_run(
 
     assert runs_dir.is_dir()
     assert not any(runs_dir.iterdir())
-    assert list_run_records(runs_dir) == ()
+    inventory = list_run_records(runs_dir)
+    assert inventory.records == ()
+    assert inventory.complete
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required for run tests")
@@ -1071,10 +1077,14 @@ def test_status_can_read_multiple_run_records(tmp_path):
         make_config(repo), second_ticket, runs_dir=runs_dir, clock=fixed_clock
     )
 
-    records = list_run_records(runs_dir)
+    inventory = list_run_records(runs_dir)
 
-    assert {record.ticket_id for record in records} == {"QDEB-003", "QDEB-004"}
-    assert {record.state for record in records} == {WorkflowState.PREPARING}
+    assert inventory.complete
+    assert {record.ticket_id for record in inventory.records} == {
+        "QDEB-003",
+        "QDEB-004",
+    }
+    assert {record.state for record in inventory.records} == {WorkflowState.PREPARING}
 
 
 def test_ticket_id_is_sanitized_for_paths():

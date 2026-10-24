@@ -193,6 +193,29 @@ ticket-automation status
 The controller requires a clean target worktree and an empty staging area at
 run creation. Baseline verification runs before the first writable Codex call.
 
+### Status inspection
+
+`ticket-automation status` is a read-only inventory. It displays every run whose
+`run.json` passes the same strict supported-schema and physical-ownership checks
+used by authoritative loading. One damaged historical entry does not hide its
+healthy siblings. Instead, status prints a separate inspection-issues section
+with a root-relative entry label and one of these stable categories:
+`invalid_record`, `unsupported_schema`, `unsafe_path`, `identity_mismatch`,
+`missing_record`, `unavailable_entry`, or `root_unavailable`.
+
+Active repository ownership is reported separately and only when the operating
+system lock is confirmed; lock metadata alone is not proof of an active owner.
+If lock inspection fails, ownership is shown as unknown or incomplete rather
+than absent. Status does not load current project configuration, inspect the
+target Git workspace, contact an agent provider, migrate old schemas, repair
+records, clean stale locks, or create a missing lock file.
+
+A complete listing, including a genuinely missing or empty `runs` directory,
+returns exit code 0. Any run-history or active-ownership inspection issue returns
+exit code 1 after all safe results have been printed. Exit code 1 can therefore
+accompany useful, trusted rows; it does not mean every displayed run is invalid.
+Argument and configuration errors retain their existing exit conventions.
+
 ## Run Model
 
 Each run has an immutable resolved policy, a snapshotted ticket, and a
