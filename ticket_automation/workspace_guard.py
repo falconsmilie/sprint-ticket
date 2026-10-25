@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+from .application.ports.workspace import (
+    LocalEnvironment,
+    WorkspaceEnvironmentSnapshot,
+    WorkspaceGuardInspection,
+    new_environments,
+)
 from .inspection import (
     InspectionBudget,
     InspectionPolicy,
     run_inspection_worker,
 )
-from .models import AttemptPhase
 from .persistence import atomic_write_json
-
-WORKSPACE_GUARD_FORMAT = "ticket_automation.workspace_environment_guard"
-WORKSPACE_GUARD_SCHEMA_VERSION = 1
 
 _SKIPPED_DIRECTORY_NAMES = frozenset(
     {
@@ -27,103 +27,6 @@ _SKIPPED_DIRECTORY_NAMES = frozenset(
         ".ruff_cache",
     }
 )
-
-
-@dataclass(frozen=True)
-class LocalEnvironment:
-    kind: str
-    root_path: Path
-    marker_paths: tuple[Path, ...]
-
-    @property
-    def primary_marker_path(self) -> Path:
-        return self.marker_paths[0]
-
-    def to_dict(
-        self, repository_path: Path, *, existed_before: bool | None = None
-    ) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "kind": self.kind,
-            "root": _relative_path(self.root_path, repository_path),
-            "root_absolute_path": str(self.root_path),
-            "markers": tuple(
-                _relative_path(marker_path, repository_path)
-                for marker_path in self.marker_paths
-            ),
-        }
-        if existed_before is not None:
-            data["existed_before"] = existed_before
-        return data
-
-
-@dataclass(frozen=True)
-class WorkspaceEnvironmentSnapshot:
-    repository_path: Path
-    environments: tuple[LocalEnvironment, ...]
-    inspection_errors: tuple[str, ...] = ()
-
-    @property
-    def inspection_complete(self) -> bool:
-        """Whether Python/Conda root detection inspected the whole repository."""
-
-        return not self.inspection_errors
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "target_repository_path": str(self.repository_path),
-            "environments": tuple(
-                environment.to_dict(self.repository_path)
-                for environment in self.environments
-            ),
-            "inspection_errors": self.inspection_errors,
-        }
-
-
-@dataclass(frozen=True)
-class WorkspaceGuardInspection:
-    phase: AttemptPhase
-    timestamp: str
-    artifact_path: Path | None
-    before: WorkspaceEnvironmentSnapshot
-    after: WorkspaceEnvironmentSnapshot
-    new_environments: tuple[LocalEnvironment, ...]
-
-    @property
-    def has_violation(self) -> bool:
-        return bool(self.new_environments)
-
-    @property
-    def has_inspection_failure(self) -> bool:
-        return not (self.before.inspection_complete and self.after.inspection_complete)
-
-    @property
-    def requires_human(self) -> bool:
-        """The deterministic V1 policy cannot safely permit this invocation."""
-
-        return self.has_violation or self.has_inspection_failure
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": WORKSPACE_GUARD_SCHEMA_VERSION,
-            "format": WORKSPACE_GUARD_FORMAT,
-            "phase": self.phase.value,
-            "timestamp": self.timestamp,
-            "target_repository_path": str(self.after.repository_path),
-            "environments_before": tuple(
-                environment.to_dict(self.before.repository_path)
-                for environment in self.before.environments
-            ),
-            "environments_after": tuple(
-                environment.to_dict(self.after.repository_path)
-                for environment in self.after.environments
-            ),
-            "new_environments": tuple(
-                environment.to_dict(self.after.repository_path, existed_before=False)
-                for environment in self.new_environments
-            ),
-            "inspection_errors_before": self.before.inspection_errors,
-            "inspection_errors_after": self.after.inspection_errors,
-        }
 
 
 def capture_workspace_environment_snapshot(
@@ -171,20 +74,6 @@ def _capture_workspace_environment_snapshot_local(
         repository_path=root,
         environments=tuple(sorted(environments, key=_environment_sort_key)),
         inspection_errors=tuple(errors),
-    )
-
-
-def new_environments(
-    before: WorkspaceEnvironmentSnapshot,
-    after: WorkspaceEnvironmentSnapshot,
-) -> tuple[LocalEnvironment, ...]:
-    before_roots = {
-        _path_identity(environment.root_path) for environment in before.environments
-    }
-    return tuple(
-        environment
-        for environment in after.environments
-        if _path_identity(environment.root_path) not in before_roots
     )
 
 

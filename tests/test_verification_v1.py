@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 import ticket_automation.process_supervision as process_supervision_module
-import ticket_automation.verification as verification_module
 from tests.helpers import (
     create_git_repo,
     create_test_run_snapshot,
@@ -21,10 +20,11 @@ from tests.helpers import (
 )
 from ticket_automation.attempts import latest_attempt
 from ticket_automation.config import VerificationCommand
+from ticket_automation.git_safety import WorkspaceSnapshot
+from ticket_automation.infrastructure.verification import SubprocessVerificationRunner
 from ticket_automation.models import AttemptPhase, StageOutcome, WorkflowState
 from ticket_automation.runs import save_run_record
 from ticket_automation.verification import (
-    SubprocessVerificationRunner,
     VerificationErrorKind,
     VerificationProcessCommand,
     VerificationProcessInfrastructureFailed,
@@ -538,7 +538,7 @@ def test_verification_snapshot_failure_is_recorded_without_starting_a_process(
         raise OSError("snapshot unavailable")
 
     monkeypatch.setattr(
-        verification_module.WorkspaceSnapshot,
+        WorkspaceSnapshot,
         "capture",
         staticmethod(fail_capture),
     )

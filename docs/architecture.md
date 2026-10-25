@@ -38,8 +38,46 @@ flowchart LR
 
 The dependency direction is inward: presentation and composition call the
 application, and the application calls the domain. Concrete adapters point to
-ports owned by `application`; application code never imports an adapter to use
-it. Composition is the only layer that knows the complete concrete object graph.
+ports owned by `application`. The protected runtime-policy modules do not import
+or construct adapters; composition supplies their concrete collaborators. The
+legacy scope described below still contains application modules with direct I/O,
+so this is a bounded guarantee rather than a claim that every application module
+is I/O-free.
+
+## Application-owned runtime boundaries
+
+The writable-operation, handoff-acceptance, and verification policies use four
+small application-owned contracts. Production composition in
+`ticket_automation.composition.root` supplies their adapters.
+
+| Responsibility | Application contract | Production adapter and concrete work |
+| --- | --- | --- |
+| Workspace inspection | `application.ports.workspace.WorkspaceInspector` and `WorkspaceInspectorFactory` | `infrastructure.workspace.GitWorkspaceInspector`; physical workspace identity, Git state, bounded snapshot and environment capture, hashes, and changed-file inspection |
+| Writable evidence | `application.ports.evidence.GuardedEvidenceStore` | `infrastructure.evidence.FileSystemGuardedEvidenceStore`; bound attempt reads, owner-token and current-record revalidation, execution/guard evidence writes, and atomic attempt transitions |
+| Handoff evidence | `application.ports.handoff_evidence.HandoffEvidenceStore` | `infrastructure.handoff_evidence.FileSystemHandoffEvidenceStore`; reporting-attempt binding, strict persisted evidence loading, schema validation, and ownership revalidation |
+| Verification execution | `application.ports.verification.VerificationProcessRunner` | `infrastructure.verification.SubprocessVerificationRunner`; launch, bounded capture, timeout, containment, termination, and descendant reaping through the existing process supervisor |
+
+`GuardedWritableOperation` and `HandoffAcceptanceService` receive these
+collaborators explicitly. Verification policy receives a
+`VerificationProcessRunner`; it chooses commands and interprets typed results,
+while the adapter owns subprocess mechanics. Lifecycle composition creates a
+workspace inspector from the run's resolved inspection policy, so resume uses
+the policy frozen into the run rather than current local configuration.
+Handoff uses one application-typed inspection session across its initial
+snapshot, patch capture, and final snapshot. The concrete session retains the
+existing cumulative deadline. `application.ports.inspection.InspectionIncomplete`
+is the inward failure category used to preserve repository-uncertain timeout
+handling without exposing the concrete inspection implementation.
+
+The port values contain facts and decisions, not open repositories, file
+handles, persistence callbacks, or mutable adapter objects. `pathlib.Path` is
+permitted as an inert path value. Constructing a path does not inspect the
+filesystem; opening, resolving, statting, enumerating, or mutating one belongs
+behind an adapter. Pure codecs, fingerprints, comparisons, timestamp creation,
+and path-shape validation may remain inward when they do not perform I/O. The
+handoff evidence request currently reuses the immutable `RunRecord`,
+`StageAttempt`, and `RunOwnership` values from the established persistence
+contract; the adapter alone uses them to access storage.
 
 Provider-specific configuration, command construction, failure details, and
 native diagnostic evidence live in the corresponding package under `providers`.
@@ -92,12 +130,37 @@ to and interpreting the replacement.
 ## Enforced rules
 
 The AST fitness checks in `tests/architecture_fitness.py` inspect source without
-importing production modules. They enforce the dependency direction, keep
-concrete provider names out of domain and application code, and reject an import
-of a leading-underscore symbol from another module. A private symbol is local to
-the module that defines it; sharing behavior requires a public contract owned by
-the appropriate layer.
+importing production modules. They enforce the package dependency direction,
+keep concrete provider names out of domain and application code, and reject an
+import of a leading-underscore symbol from another module. A private symbol is
+local to the module that defines it; sharing behavior requires a public contract
+owned by the appropriate layer.
 
-The fitness test has no debt allowlist. Any dependency violation, concrete
-provider reference in an inward layer, or cross-module private import fails the
-repository check.
+Runtime-boundary checks use resolved module identities, including flat modules.
+The guarded-operation and handoff modules, new application ports, and new
+application modules reject concrete Git/workspace, persistence, process,
+provider, presentation, and composition dependencies. Verification policy also
+rejects the concrete subprocess adapter. Probes cover absolute and relative
+imports, aliases, function-local imports, `TYPE_CHECKING` imports, known concrete
+symbols imported through wrappers, and supported filesystem calls through local
+aliases. `Path` values and the pure `timestamp_now` helper are positive cases.
+Literal `__import__` and `importlib.import_module` calls are rejected in the
+protected scope; dynamic imports are prohibited as a boundary bypass and are not
+claimed to be generally statically resolved.
+
+The review's three examples now fail independently when placed in a protected
+application module: `GitRepository`, `atomic_write_json`, and `subprocess` are
+all classified by responsibility rather than directory name.
+
+The remaining legacy application runtime modules are listed explicitly in
+`LEGACY_APPLICATION_RUNTIME_MODULES` in the fitness rule. They include lifecycle
+handler/orchestration modules, `application.agent_execution`, and the older
+reporting/final-patch port bridges. Flat orchestration modules such as
+`workflow.py`, `attempts.py`, `runs.py`, `review.py`, and `verification.py`
+still coordinate some persistence or filesystem helpers under their existing
+rules. This ticket does not present those adjacent modules as fully extracted.
+The named guarded-operation and handoff policies are not exempt, and
+verification cannot import a concrete process implementation. Adding an
+unclassified application module automatically places it in the protected
+runtime scope; moving an adapter to a new flat module or importing a known
+concrete symbol through a wrapper does not create an allowed route.

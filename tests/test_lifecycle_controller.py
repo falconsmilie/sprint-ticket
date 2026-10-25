@@ -29,6 +29,11 @@ from ticket_automation.application.lifecycle.contracts import (
 )
 from ticket_automation.application.lifecycle.progress import LifecycleProgress
 from ticket_automation.attempts import load_attempt_records
+from ticket_automation.composition import (
+    production_evidence_store,
+    production_handoff_evidence_store,
+    production_workspace_inspector_factory,
+)
 from ticket_automation.inspection import InspectionFailure
 from ticket_automation.models import (
     AttemptStatus,
@@ -381,6 +386,11 @@ def test_active_handler_mapping_covers_every_nonterminal_state(tmp_path):
         executors=make_agent_executors(workspace.config),
         final_patch_capture=dependencies["final_patch_capture"],
         verification_runner=None,
+        workspace_inspector=production_workspace_inspector_factory().create(
+            workspace.config.inspection
+        ),
+        evidence_store=production_evidence_store(),
+        handoff_evidence_store=production_handoff_evidence_store(),
     )
 
     assert set(handlers) == set(WorkflowState) - {

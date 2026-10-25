@@ -33,6 +33,8 @@ from .application.guarded_writable_operation import (
     format_writable_failure_audit,
     format_writable_guard_stop,
 )
+from .application.ports.evidence import GuardedEvidenceStore
+from .application.ports.workspace import WorkspaceInspector
 from .application.prompt_rendering import substitute_prompt_placeholders
 from .attempts import (
     AttemptMetadata,
@@ -238,6 +240,8 @@ def run_correction_stage(
     *,
     cause_set: CorrectionCauseSet,
     agent_executor: AgentExecutor,
+    workspace_inspector: WorkspaceInspector,
+    evidence_store: GuardedEvidenceStore,
     attempt_record: StageAttempt | None = None,
     clock: Callable[[], datetime] | None = None,
     run_ownership: RunOwnership | None = None,
@@ -251,6 +255,8 @@ def run_correction_stage(
             run_path,
             cause_set=cause_set,
             agent_executor=agent_executor,
+            workspace_inspector=workspace_inspector,
+            evidence_store=evidence_store,
             attempt_record=attempt_record,
             clock=clock,
             run_ownership=run_ownership,
@@ -276,6 +282,8 @@ def run_correction_stage(
         run_path,
         cause_set=cause_set,
         agent_executor=agent_executor,
+        workspace_inspector=workspace_inspector,
+        evidence_store=evidence_store,
         attempt_record=StageAttempt.from_record(owned_attempt),
         clock=clock,
         run_ownership=run_ownership,
@@ -299,6 +307,8 @@ def _run_correction_stage(
     *,
     cause_set: CorrectionCauseSet,
     agent_executor: AgentExecutor,
+    workspace_inspector: WorkspaceInspector,
+    evidence_store: GuardedEvidenceStore,
     attempt_record: StageAttempt,
     clock: Callable[[], datetime] | None = None,
     run_ownership: RunOwnership | None = None,
@@ -352,9 +362,9 @@ def _run_correction_stage(
     )
     writable_operation = GuardedWritableOperation(
         agent_executor,
+        workspace_inspector=workspace_inspector,
+        evidence_store=evidence_store,
         clock=clock,
-        run_ownership=run_ownership,
-        inspection_policy=run_record.resolved_policy.inspection,
     )
     if run_record.current_correction_round >= run_record.max_correction_rounds:
         message = "Maximum corrective rounds exhausted; human intervention is required."

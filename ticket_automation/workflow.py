@@ -18,9 +18,13 @@ from .application.lifecycle import (
 )
 from .application.lifecycle.progress import LifecycleProgress
 from .application.lifecycle.resume import resume_preflight_problem, resume_problem
+from .application.ports.evidence import GuardedEvidenceStore
 from .application.ports.handoff import FinalPatchCapture
+from .application.ports.handoff_evidence import HandoffEvidenceStore
 from .application.ports.preflight import PreflightResult, ProviderPreflight
 from .application.ports.reporting import ReportPublication, TerminalReportPublisher
+from .application.ports.verification import VerificationProcessRunner
+from .application.ports.workspace import WorkspaceInspectorFactory
 from .attempts import (
     AttemptMetadata,
     AttemptRecord,
@@ -62,7 +66,7 @@ from .runs import (
     save_owned_run_record,
     save_run_record,
 )
-from .verification import VerificationProcessRunner, VerificationStageResult
+from .verification import VerificationStageResult
 
 
 @dataclass(frozen=True)
@@ -182,7 +186,10 @@ def run_ticket_lifecycle(
     agent_executor_factory: PersistedAgentExecutorFactory,
     final_patch_capture: FinalPatchCapture,
     report_publisher: TerminalReportPublisher,
-    verification_runner: VerificationProcessRunner | None = None,
+    verification_runner: VerificationProcessRunner,
+    workspace_inspector_factory: WorkspaceInspectorFactory,
+    evidence_store: GuardedEvidenceStore,
+    handoff_evidence_store: HandoffEvidenceStore,
     clock: Callable[[], datetime] | None = None,
 ) -> LifecycleResult:
     with acquire_repository_run_lock(
@@ -203,6 +210,9 @@ def run_ticket_lifecycle(
             final_patch_capture=final_patch_capture,
             report_publisher=report_publisher,
             verification_runner=verification_runner,
+            workspace_inspector_factory=workspace_inspector_factory,
+            evidence_store=evidence_store,
+            handoff_evidence_store=handoff_evidence_store,
             clock=clock,
         )
 
@@ -218,7 +228,10 @@ def _run_ticket_lifecycle_locked(
     agent_executor_factory: PersistedAgentExecutorFactory,
     final_patch_capture: FinalPatchCapture,
     report_publisher: TerminalReportPublisher,
-    verification_runner: VerificationProcessRunner | None,
+    verification_runner: VerificationProcessRunner,
+    workspace_inspector_factory: WorkspaceInspectorFactory,
+    evidence_store: GuardedEvidenceStore,
+    handoff_evidence_store: HandoffEvidenceStore,
     clock: Callable[[], datetime] | None,
 ) -> LifecycleResult:
     executors = agent_executor_factory.create_executors(resolved_policy)
@@ -248,6 +261,9 @@ def _run_ticket_lifecycle_locked(
         executors=executors,
         final_patch_capture=final_patch_capture,
         verification_runner=verification_runner,
+        workspace_inspector=workspace_inspector_factory.create(config.inspection),
+        evidence_store=evidence_store,
+        handoff_evidence_store=handoff_evidence_store,
     )
     progress = LifecycleProgress()
     return LifecycleController(
@@ -272,7 +288,10 @@ def resume_ticket_lifecycle(
     agent_executor_factory: PersistedAgentExecutorFactory,
     final_patch_capture: FinalPatchCapture,
     report_publisher: TerminalReportPublisher,
-    verification_runner: VerificationProcessRunner | None = None,
+    verification_runner: VerificationProcessRunner,
+    workspace_inspector_factory: WorkspaceInspectorFactory,
+    evidence_store: GuardedEvidenceStore,
+    handoff_evidence_store: HandoffEvidenceStore,
     clock: Callable[[], datetime] | None = None,
 ) -> LifecycleResult:
     try:
@@ -300,6 +319,9 @@ def resume_ticket_lifecycle(
             final_patch_capture=final_patch_capture,
             report_publisher=report_publisher,
             verification_runner=verification_runner,
+            workspace_inspector_factory=workspace_inspector_factory,
+            evidence_store=evidence_store,
+            handoff_evidence_store=handoff_evidence_store,
             clock=clock,
             run_ownership=run_ownership,
         )
@@ -315,7 +337,10 @@ def _resume_ticket_lifecycle_locked(
     agent_executor_factory: PersistedAgentExecutorFactory,
     final_patch_capture: FinalPatchCapture,
     report_publisher: TerminalReportPublisher,
-    verification_runner: VerificationProcessRunner | None,
+    verification_runner: VerificationProcessRunner,
+    workspace_inspector_factory: WorkspaceInspectorFactory,
+    evidence_store: GuardedEvidenceStore,
+    handoff_evidence_store: HandoffEvidenceStore,
     clock: Callable[[], datetime] | None,
     run_ownership: RunOwnership,
 ) -> LifecycleResult:
@@ -383,6 +408,9 @@ def _resume_ticket_lifecycle_locked(
             executors=executors,
             final_patch_capture=final_patch_capture,
             verification_runner=verification_runner,
+            workspace_inspector=workspace_inspector_factory.create(config.inspection),
+            evidence_store=evidence_store,
+            handoff_evidence_store=handoff_evidence_store,
         )
         return LifecycleController(
             handlers=handlers,

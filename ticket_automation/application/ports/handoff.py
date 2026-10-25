@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from ...inspection import InspectionBudget
 from ...run_ownership import RunOwnership
+from .workspace import WorkspaceInspectionSession
 
 FINAL_PATCH_FILE = "final.patch"
 _GIT_OBJECT_RE = re.compile(r"[0-9a-fA-F]{40,64}")
@@ -21,7 +21,7 @@ class FinalPatchCaptureRequest:
     baseline_sha: str
     destination: Path
     run_ownership: RunOwnership | None = None
-    inspection_budget: InspectionBudget | None = None
+    inspection_budget: WorkspaceInspectionSession | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.repository_path, Path):
@@ -36,10 +36,6 @@ class FinalPatchCaptureRequest:
             self.run_ownership, RunOwnership
         ):
             raise TypeError("run_ownership must be a RunOwnership or None.")
-        if self.inspection_budget is not None and not isinstance(
-            self.inspection_budget, InspectionBudget
-        ):
-            raise TypeError("inspection_budget must be an InspectionBudget or None.")
 
 
 @dataclass(frozen=True)

@@ -14,12 +14,14 @@ from tests.helpers import (
     make_config,
     make_run_dependencies,
     run_test_stage,
+    run_ticket_lifecycle,
 )
 from tests.lifecycle_characterization_fixtures import TickingClock
 from tests.test_prompt_rendering import _recording_executor
 from ticket_automation.application.agent_execution import AgentTaskKind
 from ticket_automation.attempts import attempt_result_path, latest_attempt
 from ticket_automation.config import VerificationCommand, VerificationOutputSettings
+from ticket_automation.infrastructure.verification import SubprocessVerificationRunner
 from ticket_automation.models import (
     AttemptPhase,
     StageOutcome,
@@ -32,7 +34,6 @@ from ticket_automation.process_supervision import (
 )
 from ticket_automation.runs import save_run_record
 from ticket_automation.verification import (
-    SubprocessVerificationRunner,
     VerificationErrorKind,
     VerificationProcessCommand,
     run_verification_stage,
@@ -46,7 +47,6 @@ from ticket_automation.verification_evidence import (
     VerificationPresentationBudgetError,
     read_verification_result_text,
 )
-from ticket_automation.workflow import run_ticket_lifecycle
 
 _GENERATE_OUTPUT = r"""
 import os

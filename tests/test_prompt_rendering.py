@@ -10,7 +10,13 @@ import ticket_automation.corrections as corrections_module
 import ticket_automation.implementation as implementation_module
 import ticket_automation.review as review_module
 from tests.fake_agent_executor import InMemoryAgentExecutor
-from tests.helpers import GIT, create_git_repo, make_config, make_run_dependencies
+from tests.helpers import (
+    GIT,
+    create_git_repo,
+    make_config,
+    make_run_dependencies,
+    run_ticket_lifecycle,
+)
 from tests.lifecycle_characterization_fixtures import TickingClock
 from ticket_automation.application.agent_execution import (
     AgentExecution,
@@ -35,7 +41,6 @@ from ticket_automation.domain.task_results import (
 from ticket_automation.models import AttemptPhase, VerificationStatus, WorkflowState
 from ticket_automation.verification import VerificationProcessResult
 from ticket_automation.verification_evidence import read_verification_result_text
-from ticket_automation.workflow import run_ticket_lifecycle
 
 _REVIEW_TOKENS = (
     "{{ORIGINAL_TICKET}}",

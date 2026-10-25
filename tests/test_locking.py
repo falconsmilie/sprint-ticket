@@ -23,6 +23,8 @@ from tests.helpers import (
     make_report_publisher,
     make_resume_agent_executor_factory,
     make_run_dependencies,
+    resume_ticket_lifecycle,
+    run_ticket_lifecycle,
 )
 from ticket_automation.application.ports.preflight import (
     PreflightCheck,
@@ -42,7 +44,6 @@ from ticket_automation.verification import (
     VerificationProcessCommand,
     VerificationProcessResult,
 )
-from ticket_automation.workflow import resume_ticket_lifecycle, run_ticket_lifecycle
 
 LOCK_HOLDER_SCRIPT = """
 from __future__ import annotations

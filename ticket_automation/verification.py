@@ -7,9 +7,26 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from .application.agent_execution import AttemptArtifactLayout
+from .application.ports.verification import (
+    OutputLimitReason,
+    VerificationProcessCommand,
+    VerificationProcessInfrastructureFailed,
+    VerificationProcessInfrastructureFailure,
+    VerificationProcessResult,
+    VerificationProcessRunner,
+    VerificationProcessTimedOut,
+    VerificationProcessTimeout,
+    VerificationStreamCapture,
+)
+from .application.ports.workspace import (
+    WorkspaceChange,
+    WorkspaceInspector,
+    WorkspaceSnapshot,
+    workspace_safety_changes,
+)
 from .attempts import (
     AttemptMetadata,
     StageAttempt,
@@ -19,9 +36,6 @@ from .attempts import (
     start_attempt,
 )
 from .config import AppConfig, VerificationCommand, VerificationOutputSettings
-from .git import GitRepository
-from .git_safety import WorkspaceChange, WorkspaceSnapshot, workspace_safety_changes
-from .inspection import InspectionFailure
 from .models import (
     PHASE_DEFINITIONS,
     AttemptPhase,
@@ -30,10 +44,6 @@ from .models import (
     WorkflowState,
 )
 from .persistence import atomic_write_json, format_timestamp
-from .process_supervision import (
-    OwnedProcessResult,
-    run_owned_process,
-)
 from .resolved_config import config_from_resolved_run_policy
 from .run_ownership import RunOwnership
 from .runs import (
@@ -49,10 +59,8 @@ from .runs import (
     load_run_record_for_owner,
 )
 from .verification_capture import (
-    OutputLimitReason,
     VerificationCaptureSession,
     VerificationRoundOutputBudget,
-    VerificationStreamCapture,
 )
 from .verification_evidence import (
     VERIFICATION_ROUND_FORMAT,
@@ -188,149 +196,6 @@ class VerificationFailure:
             exit_code=value["exit_code"],
             result_path=Path(result_path),
         )
-
-
-@dataclass(frozen=True)
-class VerificationProcessCommand:
-    argv: tuple[str, ...]
-    cwd: Path
-    capture: VerificationCaptureSession | None = None
-
-
-@dataclass(frozen=True)
-class VerificationProcessResult:
-    returncode: int
-    stdout: str
-    stderr: str
-    stdout_capture: VerificationStreamCapture | None = None
-    stderr_capture: VerificationStreamCapture | None = None
-    cleanup_confirmed: bool = True
-
-
-@dataclass(frozen=True)
-class VerificationProcessTimeout:
-    stdout: str
-    stderr: str
-    timeout_seconds: float
-    stdout_capture: VerificationStreamCapture | None = None
-    stderr_capture: VerificationStreamCapture | None = None
-
-
-class VerificationProcessTimedOut(TimeoutError):
-    def __init__(self, result: VerificationProcessTimeout):
-        super().__init__(
-            f"Verification command timed out after {result.timeout_seconds:g} seconds."
-        )
-        self.result = result
-
-
-@dataclass(frozen=True)
-class VerificationProcessInfrastructureFailure:
-    stdout: str
-    stderr: str
-    message: str
-    cleanup_confirmed: bool
-    capture_failed: bool = False
-    stdout_capture: VerificationStreamCapture | None = None
-    stderr_capture: VerificationStreamCapture | None = None
-
-
-class VerificationProcessInfrastructureFailed(RuntimeError):
-    def __init__(self, result: VerificationProcessInfrastructureFailure):
-        super().__init__(result.message)
-        self.result = result
-
-
-class VerificationProcessRunner(Protocol):
-    def run(
-        self,
-        command: VerificationProcessCommand,
-        *,
-        timeout_seconds: float | None,
-    ) -> VerificationProcessResult: ...
-
-
-class SubprocessVerificationRunner:
-    def __init__(
-        self,
-        *,
-        supervisor: Callable[..., OwnedProcessResult] = run_owned_process,
-    ) -> None:
-        self._supervisor = supervisor
-
-    def run(
-        self,
-        command: VerificationProcessCommand,
-        *,
-        timeout_seconds: float | None,
-    ) -> VerificationProcessResult:
-        owns_capture = command.capture is None
-        capture = command.capture or VerificationCaptureSession.temporary(
-            VerificationOutputSettings()
-        )
-        try:
-            process = self._supervisor(
-                command.argv,
-                cwd=command.cwd,
-                timeout_seconds=timeout_seconds,
-                stdout_sink=capture.stdout,
-                stderr_sink=capture.stderr,
-            )
-            cleanup_confirmed = bool(
-                process.cleanup.tree_termination_confirmed
-                and process.cleanup.output_drained
-            )
-            captures = capture.finalize(
-                process_completed=not process.timed_out
-                and process.returncode is not None,
-                output_drained=process.cleanup.output_drained,
-                external_failure=process.infrastructure_error,
-            )
-            stdout = captures[0].excerpt
-            stderr = captures[1].excerpt
-            if (
-                capture.capture_failure is not None
-                or process.infrastructure_error is not None
-                or not cleanup_confirmed
-            ):
-                detail = (
-                    capture.capture_failure
-                    or process.infrastructure_error
-                    or ("verification process cleanup could not be confirmed")
-                )
-                raise VerificationProcessInfrastructureFailed(
-                    VerificationProcessInfrastructureFailure(
-                        stdout=stdout,
-                        stderr=stderr,
-                        message=detail,
-                        cleanup_confirmed=cleanup_confirmed,
-                        capture_failed=capture.capture_failure is not None,
-                        stdout_capture=captures[0],
-                        stderr_capture=captures[1],
-                    )
-                )
-            if process.timed_out:
-                raise VerificationProcessTimedOut(
-                    VerificationProcessTimeout(
-                        stdout=stdout,
-                        stderr=stderr,
-                        timeout_seconds=float(timeout_seconds or 0),
-                        stdout_capture=captures[0],
-                        stderr_capture=captures[1],
-                    )
-                )
-            assert process.returncode is not None
-            return VerificationProcessResult(
-                returncode=process.returncode,
-                stdout=stdout,
-                stderr=stderr,
-                stdout_capture=captures[0],
-                stderr_capture=captures[1],
-                cleanup_confirmed=cleanup_confirmed,
-            )
-        finally:
-            if owns_capture:
-                capture.cleanup_temporary()
 
 
 @dataclass(frozen=True)
@@ -488,6 +353,7 @@ def run_baseline_verification_stage(
     run_dir: Path | str,
     *,
     process_runner: VerificationProcessRunner | None = None,
+    workspace_inspector: WorkspaceInspector,
     attempt_record: StageAttempt,
     clock: Callable[[], datetime] | None = None,
     run_ownership: RunOwnership | None = None,
@@ -519,12 +385,14 @@ def run_baseline_verification_stage(
         if run_ownership is None
         else load_baseline_record_for_owner(run_ownership)
     )
-    repository = GitRepository(
-        Path(run_record.target_repository_path),
-        policy=run_record.resolved_policy.inspection,
+    repository_path = Path(run_record.target_repository_path)
+    inspection = workspace_inspector.inspect(
+        repository_path,
+        operation="clean baseline verification inspection",
+        include_environment=False,
     )
-    try:
-        snapshot = WorkspaceSnapshot.capture(repository)
+    snapshot = inspection.snapshot
+    if snapshot is not None:
         violations = _baseline_violations(
             run_path,
             run_record,
@@ -533,16 +401,13 @@ def run_baseline_verification_stage(
             run_ownership=run_ownership,
         )
         before = snapshot.fingerprint
-    except InspectionFailure:
-        raise
-    except (OSError, RuntimeError, ValueError) as error:
-        snapshot = None
+    else:
         before = None
         violations = (
             VerificationSafetyViolation(
                 "repository-inspection",
                 "complete clean-baseline inspection",
-                f"{type(error).__name__}: {error}",
+                inspection.error or "workspace snapshot unavailable",
                 "Clean baseline repository inspection failed.",
             ),
         )
@@ -573,10 +438,11 @@ def run_baseline_verification_stage(
         round_result = _run_round(
             config.verification.commands,
             output_policy=config.verification.output,
-            cwd=repository.path,
+            cwd=repository_path,
             round_index=0,
             result_path=result_path,
-            repository=repository,
+            repository_path=repository_path,
+            workspace_inspector=workspace_inspector,
             before_snapshot=snapshot,
             include_failures=False,
             process_runner=process_runner,
@@ -591,6 +457,7 @@ def run_baseline_verification_stage(
         round_result=round_result,
         baseline=True,
         artifact_layout=artifact_layout,
+        workspace_inspector=workspace_inspector,
     )
 
 
@@ -599,6 +466,7 @@ def run_verification_stage(
     run_dir: Path | str,
     *,
     process_runner: VerificationProcessRunner | None = None,
+    workspace_inspector: WorkspaceInspector,
     round_index: int | None = None,
     attempt_record: StageAttempt | None = None,
     clock: Callable[[], datetime] | None = None,
@@ -612,6 +480,7 @@ def run_verification_stage(
             config,
             run_path,
             process_runner=process_runner,
+            workspace_inspector=workspace_inspector,
             round_index=round_index,
             attempt_record=attempt_record,
             clock=clock,
@@ -624,17 +493,12 @@ def run_verification_stage(
     )
     if run_record.state is not WorkflowState.VERIFYING:
         raise VerificationError("Verification requires VERIFYING state.")
-    try:
-        before = WorkspaceSnapshot.capture(
-            GitRepository(
-                Path(run_record.target_repository_path),
-                policy=run_record.resolved_policy.inspection,
-            )
-        ).fingerprint
-    except InspectionFailure:
-        raise
-    except (OSError, RuntimeError, ValueError):
-        before = None
+    inspection = workspace_inspector.inspect(
+        Path(run_record.target_repository_path),
+        operation="verification attempt-start inspection",
+        include_environment=False,
+    )
+    before = None if inspection.snapshot is None else inspection.snapshot.fingerprint
     owned_attempt = start_attempt(
         run_path,
         phase=AttemptPhase.VERIFYING,
@@ -646,6 +510,7 @@ def run_verification_stage(
         config,
         run_path,
         process_runner=process_runner,
+        workspace_inspector=workspace_inspector,
         round_index=round_index,
         attempt_record=StageAttempt.from_record(owned_attempt),
         clock=clock,
@@ -668,7 +533,8 @@ def _run_verification_stage(
     config: AppConfig,
     run_dir: Path | str,
     *,
-    process_runner: VerificationProcessRunner | None = None,
+    process_runner: VerificationProcessRunner,
+    workspace_inspector: WorkspaceInspector,
     round_index: int | None = None,
     attempt_record: StageAttempt,
     clock: Callable[[], datetime] | None = None,
@@ -693,27 +559,26 @@ def _run_verification_stage(
     )
     assert attempt.artifact_layout is not None
     artifact_layout = attempt.artifact_layout
-    repository = GitRepository(
-        Path(run_record.target_repository_path),
-        policy=run_record.resolved_policy.inspection,
+    repository_path = Path(run_record.target_repository_path)
+    inspection = workspace_inspector.inspect(
+        repository_path,
+        operation="pre-verification workspace inspection",
+        include_environment=False,
     )
     selected_round = (
         run_record.current_correction_round if round_index is None else round_index
     )
-    try:
-        snapshot = WorkspaceSnapshot.capture(repository)
+    snapshot = inspection.snapshot
+    if snapshot is not None:
         before = snapshot.fingerprint
-        violations = _verification_violations(repository, run_record, snapshot)
-    except InspectionFailure:
-        raise
-    except (OSError, RuntimeError, ValueError) as error:
-        snapshot = None
+        violations = _verification_violations(run_record, snapshot)
+    else:
         before = None
         violations = (
             VerificationSafetyViolation(
                 "repository-inspection",
                 "complete pre-verification inspection",
-                f"{type(error).__name__}: {error}",
+                inspection.error or "workspace snapshot unavailable",
                 "Repository inspection failed before deterministic verification.",
             ),
         )
@@ -744,10 +609,11 @@ def _run_verification_stage(
         round_result = _run_round(
             config.verification.commands,
             output_policy=config.verification.output,
-            cwd=repository.path,
+            cwd=repository_path,
             round_index=selected_round,
             result_path=result_path,
-            repository=repository,
+            repository_path=repository_path,
+            workspace_inspector=workspace_inspector,
             before_snapshot=snapshot,
             include_failures=True,
             process_runner=process_runner,
@@ -762,6 +628,7 @@ def _run_verification_stage(
         round_result=round_result,
         baseline=False,
         artifact_layout=artifact_layout,
+        workspace_inspector=workspace_inspector,
     )
 
 
@@ -772,7 +639,8 @@ def _run_round(
     cwd: Path,
     round_index: int,
     result_path: Path,
-    repository: GitRepository | None,
+    repository_path: Path | None,
+    workspace_inspector: WorkspaceInspector,
     before_snapshot: WorkspaceSnapshot | None,
     include_failures: bool,
     process_runner: VerificationProcessRunner | None,
@@ -780,7 +648,9 @@ def _run_round(
     artifact_layout: AttemptArtifactLayout,
 ) -> VerificationRound:
     started = _utcnow(clock)
-    runner = process_runner or SubprocessVerificationRunner()
+    if process_runner is None:
+        raise TypeError("process_runner is required; composition must supply it")
+    runner = process_runner
     round_budget = VerificationRoundOutputBudget(output_policy)
     command_results: list[VerificationCommandResult] = []
     for index, command in enumerate(commands):
@@ -808,7 +678,9 @@ def _run_round(
             )
             break
     commands_result = tuple(command_results)
-    violations = _after_violations(repository, before_snapshot)
+    violations = _after_violations(
+        repository_path, before_snapshot, workspace_inspector=workspace_inspector
+    )
     ended = _utcnow(clock)
     result = VerificationRound(
         round_index=round_index,
@@ -839,6 +711,7 @@ def _finish_stage(
     round_result: VerificationRound,
     baseline: bool,
     artifact_layout: AttemptArtifactLayout,
+    workspace_inspector: WorkspaceInspector,
 ) -> VerificationStageResult:
     artifact_layout.revalidate()
     if round_result.safety_violations or round_result.errored_commands:
@@ -859,17 +732,12 @@ def _finish_stage(
             if baseline
             else "Verification passed; review can start."
         )
-    try:
-        after = WorkspaceSnapshot.capture(
-            GitRepository(
-                Path(run_record.target_repository_path),
-                policy=run_record.resolved_policy.inspection,
-            )
-        ).fingerprint
-    except InspectionFailure:
-        raise
-    except (OSError, RuntimeError, ValueError):
-        after = None
+    inspection = workspace_inspector.inspect(
+        Path(run_record.target_repository_path),
+        operation="post-verification stage inspection",
+        include_environment=False,
+    )
+    after = None if inspection.snapshot is None else inspection.snapshot.fingerprint
     process_started = _round_process_started(round_result.commands)
     return VerificationStageResult(
         run_dir=run_path,
@@ -1257,11 +1125,9 @@ def _baseline_violations(
 
 
 def _verification_violations(
-    repository: GitRepository,
     record: RunRecord,
     snapshot: WorkspaceSnapshot,
 ) -> tuple[VerificationSafetyViolation, ...]:
-    del repository
     return _as_violations(
         workspace_safety_changes(
             snapshot,
@@ -1273,24 +1139,28 @@ def _verification_violations(
 
 
 def _after_violations(
-    repository: GitRepository | None,
+    repository_path: Path | None,
     before: WorkspaceSnapshot | None,
+    *,
+    workspace_inspector: WorkspaceInspector,
 ) -> tuple[VerificationSafetyViolation, ...]:
-    if repository is None or before is None:
+    if repository_path is None or before is None:
         return ()
-    try:
-        return _as_violations(before.compare(WorkspaceSnapshot.capture(repository)))
-    except InspectionFailure:
-        raise
-    except (OSError, RuntimeError, ValueError) as error:
+    inspection = workspace_inspector.inspect(
+        repository_path,
+        operation="post-verification command inspection",
+        include_environment=False,
+    )
+    if inspection.snapshot is None:
         return (
             VerificationSafetyViolation(
                 "repository-inspection",
                 "complete post-verification inspection",
-                f"{type(error).__name__}: {error}",
+                inspection.error or "workspace snapshot unavailable",
                 "Repository inspection failed after verification.",
             ),
         )
+    return _as_violations(before.compare(inspection.snapshot))
 
 
 def _as_violations(
@@ -1337,7 +1207,6 @@ def _utcnow(clock: Callable[[], datetime] | None) -> datetime:
 
 
 __all__ = [
-    "SubprocessVerificationRunner",
     "VerificationCommandResult",
     "VerificationError",
     "VerificationErrorKind",

@@ -17,7 +17,11 @@ from ticket_automation.application.agent_execution import (
 )
 from ticket_automation.composition import (
     prepare_production_agents,
+    production_evidence_store,
     production_final_patch_capture,
+    production_handoff_evidence_store,
+    production_verification_runner,
+    production_workspace_inspector_factory,
 )
 from ticket_automation.composition.providers import RegisteredProviderExecutorFactory
 from ticket_automation.config import (
@@ -493,6 +497,119 @@ def make_final_patch_capture():
     return production_final_patch_capture()
 
 
+def make_guarded_writable_operation(executor, **kwargs):
+    """Build the writable application service with production adapters."""
+
+    from ticket_automation.application.guarded_writable_operation import (
+        GuardedWritableOperation,
+    )
+    from ticket_automation.inspection import InspectionPolicy
+
+    workspace_inspector = kwargs.pop("workspace_inspector", None)
+    evidence_store = kwargs.pop("evidence_store", None)
+    kwargs.pop("run_ownership", None)
+    return GuardedWritableOperation(
+        executor,
+        workspace_inspector=workspace_inspector
+        or production_workspace_inspector_factory().create(InspectionPolicy()),
+        evidence_store=evidence_store or production_evidence_store(),
+        **kwargs,
+    )
+
+
+def make_handoff_acceptance_service(*, patch_capture, evidence_store=None):
+    """Build a handoff service using the inspection policy frozen in its request."""
+
+    from ticket_automation.application.handoff_acceptance import (
+        HandoffAcceptanceService,
+    )
+
+    class BoundHandoffService:
+        def accept(self, request):
+            service = HandoffAcceptanceService(
+                patch_capture=patch_capture,
+                workspace_inspector=production_workspace_inspector_factory().create(
+                    request.run_record.resolved_policy.inspection
+                ),
+                evidence_store=evidence_store or production_handoff_evidence_store(),
+            )
+            return service.accept(request)
+
+    return BoundHandoffService()
+
+
+def run_ticket_lifecycle(*args, **kwargs):
+    """Run the workflow with the explicit production runtime boundaries."""
+
+    from ticket_automation.workflow import run_ticket_lifecycle as run
+
+    kwargs.setdefault("verification_runner", production_verification_runner())
+    kwargs.setdefault(
+        "workspace_inspector_factory", production_workspace_inspector_factory()
+    )
+    kwargs.setdefault("evidence_store", production_evidence_store())
+    kwargs.setdefault("handoff_evidence_store", production_handoff_evidence_store())
+    return run(*args, **kwargs)
+
+
+def resume_ticket_lifecycle(*args, **kwargs):
+    """Resume the workflow with the explicit production runtime boundaries."""
+
+    from ticket_automation.workflow import resume_ticket_lifecycle as resume
+
+    kwargs.setdefault("verification_runner", production_verification_runner())
+    kwargs.setdefault(
+        "workspace_inspector_factory", production_workspace_inspector_factory()
+    )
+    kwargs.setdefault("evidence_store", production_evidence_store())
+    kwargs.setdefault("handoff_evidence_store", production_handoff_evidence_store())
+    return resume(*args, **kwargs)
+
+
+def run_implementation_stage(config, *args, **kwargs):
+    from ticket_automation.implementation import run_implementation_stage as run
+
+    kwargs.setdefault(
+        "workspace_inspector",
+        production_workspace_inspector_factory().create(config.inspection),
+    )
+    kwargs.setdefault("evidence_store", production_evidence_store())
+    return run(config, *args, **kwargs)
+
+
+def run_correction_stage(config, *args, **kwargs):
+    from ticket_automation.corrections import run_correction_stage as run
+
+    kwargs.setdefault(
+        "workspace_inspector",
+        production_workspace_inspector_factory().create(config.inspection),
+    )
+    kwargs.setdefault("evidence_store", production_evidence_store())
+    return run(config, *args, **kwargs)
+
+
+def run_verification_stage(config, *args, **kwargs):
+    from ticket_automation.verification import run_verification_stage as run
+
+    kwargs.setdefault(
+        "workspace_inspector",
+        production_workspace_inspector_factory().create(config.inspection),
+    )
+    return run(config, *args, **kwargs)
+
+
+def run_baseline_verification_stage(config, *args, **kwargs):
+    from ticket_automation.verification import (
+        run_baseline_verification_stage as run,
+    )
+
+    kwargs.setdefault(
+        "workspace_inspector",
+        production_workspace_inspector_factory().create(config.inspection),
+    )
+    return run(config, *args, **kwargs)
+
+
 def make_report_publisher():
     """Build the filesystem report adapter used by lifecycle tests."""
 
@@ -513,6 +630,19 @@ def run_test_stage(stage, phase, config, run_dir, **kwargs):
     from ticket_automation.git_safety import WorkspaceSnapshot
     from ticket_automation.models import AttemptPhase
     from ticket_automation.runs import RUN_RECORD_FILE, load_run_record
+
+    if stage.__name__ in {
+        "run_baseline_verification_stage",
+        "run_verification_stage",
+        "run_implementation_stage",
+        "run_correction_stage",
+    }:
+        kwargs.setdefault(
+            "workspace_inspector",
+            production_workspace_inspector_factory().create(config.inspection),
+        )
+    if stage.__name__ in {"run_implementation_stage", "run_correction_stage"}:
+        kwargs.setdefault("evidence_store", production_evidence_store())
 
     run_path = Path(run_dir)
     before = None

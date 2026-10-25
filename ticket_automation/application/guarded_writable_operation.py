@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Generic, TypeAlias, TypeVar, final
 
 from ..application.agent_execution import (
-    EXECUTION_EVIDENCE_FILE,
-    WORKSPACE_GUARD_FILE,
     AgentCapability,
     AgentContractError,
     AgentExecution,
@@ -24,29 +22,24 @@ from ..application.agent_execution import (
     InvocationStart,
     RepositoryAccess,
 )
-from ..attempts import (
-    AttemptMetadata,
-    AttemptRecord,
-    load_attempt_records,
-    update_attempt,
+from ..application.ports.evidence import (
+    EvidenceOwnershipLost,
+    GuardedEvidenceStore,
+    WritableAttemptState,
 )
-from ..audit import changed_files_including_untracked
-from ..domain.task_results import TaskResult
-from ..execution_evidence import evidence_from_execution, write_execution_evidence
-from ..git import GitRepository
-from ..git_safety import WorkspaceChange, WorkspaceSnapshot, workspace_safety_changes
-from ..inspection import InspectionBudget, InspectionPolicy
-from ..models import AttemptPhase, AttemptStatus
-from ..persistence import timestamp_now
-from ..run_ownership import RunOwnership, RunOwnershipError
-from ..workspace_guard import (
+from ..application.ports.workspace import (
+    WorkspaceChange,
     WorkspaceEnvironmentSnapshot,
     WorkspaceGuardInspection,
-    capture_workspace_environment_snapshot,
+    WorkspaceInspector,
+    WorkspaceSnapshot,
     format_workspace_hygiene_violation,
     new_environments,
-    write_workspace_guard_inspection,
+    workspace_safety_changes,
 )
+from ..domain.task_results import TaskResult
+from ..models import AttemptPhase
+from ..persistence import timestamp_now
 
 ResultT = TypeVar("ResultT", bound=TaskResult)
 _OUTCOME_SEAL = object()
@@ -183,8 +176,7 @@ class GuardedWritableRejectionRequest:
             raise TypeError("safety_violations must be a tuple of safety violations.")
         if not isinstance(self.artifact_layout, AttemptArtifactLayout):
             raise TypeError("artifact_layout must be an AttemptArtifactLayout.")
-        self.artifact_layout.revalidate()
-        if self.artifact_layout.attempt_root != self.artifact_directory.resolve():
+        if self.artifact_layout.attempt_root != self.artifact_directory.absolute():
             raise ValueError(
                 "artifact_layout attempt root must match artifact_directory."
             )
@@ -206,12 +198,6 @@ class WritableAudit(Generic[ResultT]):
             self.execution, AgentExecution
         ):
             raise TypeError("execution must be an AgentExecution or None.")
-        for name, snapshot in (
-            ("before_workspace", self.before_workspace),
-            ("after_workspace", self.after_workspace),
-        ):
-            if snapshot is not None and not isinstance(snapshot, WorkspaceSnapshot):
-                raise TypeError(f"{name} must be a WorkspaceSnapshot or None.")
         if not isinstance(self.workspace_guard, WorkspaceGuardInspection):
             raise TypeError("workspace_guard must be a WorkspaceGuardInspection.")
         if not isinstance(self.safety_violations, tuple) or not all(
@@ -383,10 +369,10 @@ def _require_persisted_guard(audit: WritableAudit[TaskResult]) -> None:
 class _AttemptTracker:
     artifact_directory: Path
     artifact_layout: AttemptArtifactLayout
-    record: AttemptRecord | None
+    record: WritableAttemptState | None
     before_snapshot: WorkspaceSnapshot | None
     before_error: str | None
-    run_ownership: RunOwnership | None = None
+    store: GuardedEvidenceStore
     process_started: bool = False
     evidence_errors: list[str] = field(default_factory=list)
     _start_lock: threading.Lock = field(
@@ -396,7 +382,7 @@ class _AttemptTracker:
     )
 
     def revalidate(self) -> None:
-        self.artifact_layout.revalidate()
+        self.store.revalidate(self.artifact_layout)
 
     @property
     def before_complete(self) -> bool:
@@ -424,46 +410,54 @@ class _AttemptTracker:
         # store revalidates the complete expected record in the same short
         # commit fence as replacement, which excludes a stale observer after a
         # newer controller-owned update or finalisation.
-        self._update(process_started=True, propagate_interrupt=True)
+        if self.record is None:
+            return
+        try:
+            self.record = self.store.record_started(self.record)
+        except BaseException as update_error:
+            self.revalidate()
+            self.evidence_errors.append(
+                f"attempt-ledger: {type(update_error).__name__}: {update_error}"
+            )
+            if not isinstance(update_error, Exception):
+                raise
 
     def record_after(
         self,
         snapshot: WorkspaceSnapshot | None,
         error: str | None,
     ) -> None:
-        if snapshot is not None:
-            self._update(after_workspace_fingerprint=snapshot.fingerprint)
-            return
         if self.record is None:
             return
-        detail = error or "Could not capture a post-call canonical workspace snapshot."
-        self._update(
-            metadata=replace(self.record.metadata, after_workspace_error=detail)
-        )
-
-    def _update(self, *, propagate_interrupt: bool = False, **changes: object) -> None:
-        if self.record is None:
-            return
-        with self._start_lock:
-            changes.setdefault("process_started", self.process_started)
-        self.revalidate()
         try:
-            self.record = update_attempt(
+            self.record = self.store.record_after(
                 self.record,
-                run_ownership=self.run_ownership,
-                **changes,
+                fingerprint=None if snapshot is None else snapshot.fingerprint,
+                error=(
+                    error
+                    or "Could not capture a post-call canonical workspace snapshot."
+                    if snapshot is None
+                    else None
+                ),
             )
-        except RunOwnershipError:
-            raise
-        except BaseException as error:
-            # If the update raced with replacement of the bound ledger, ownership
-            # loss is authoritative and must not be reduced to an evidence warning.
+        except BaseException as update_error:  # noqa: BLE001 - fail closed.
             self.revalidate()
             self.evidence_errors.append(
-                f"attempt-ledger: {type(error).__name__}: {error}"
+                f"attempt-ledger: {type(update_error).__name__}: {update_error}"
             )
-            if propagate_interrupt and not isinstance(error, Exception):
-                raise
+
+    def record_execution(self) -> None:
+        if self.record is None:
+            return
+        try:
+            self.record = self.store.record_execution(self.record)
+        except EvidenceOwnershipLost:
+            raise
+        except BaseException as update_error:  # noqa: BLE001 - fail closed.
+            self.revalidate()
+            self.evidence_errors.append(
+                f"attempt-ledger: {type(update_error).__name__}: {update_error}"
+            )
 
 
 class GuardedWritableOperation:
@@ -473,16 +467,14 @@ class GuardedWritableOperation:
         self,
         executor: AgentExecutor,
         *,
+        workspace_inspector: WorkspaceInspector,
+        evidence_store: GuardedEvidenceStore,
         clock: Callable[[], datetime] | None = None,
-        run_ownership: RunOwnership | None = None,
-        inspection_policy: InspectionPolicy | None = None,
     ) -> None:
         self._executor = executor
+        self._workspace_inspector = workspace_inspector
+        self._evidence_store = evidence_store
         self._clock = clock
-        if run_ownership is not None and not isinstance(run_ownership, RunOwnership):
-            raise TypeError("run_ownership must be a RunOwnership or None.")
-        self._run_ownership = run_ownership
-        self._inspection_policy = inspection_policy or InspectionPolicy()
 
     def execute(
         self,
@@ -494,17 +486,14 @@ class GuardedWritableOperation:
             request.execution_request.artifact_directory,
             artifact_layout=layout,
         )
-        repository = GitRepository(
-            request.baseline.repository_path,
-            policy=self._inspection_policy,
-        )
+        repository = request.baseline.repository_path
         tracker, environment_before = self._capture_before(
             repository,
             phase=request.phase,
             artifact_directory=request.execution_request.artifact_directory,
             artifact_layout=layout,
         )
-        starting_violations = _starting_violations(
+        starting_violations = evaluate_writable_start(
             tracker.before_snapshot,
             request.baseline,
         )
@@ -578,13 +567,9 @@ class GuardedWritableOperation:
             )
             if contract_problem is not None:
                 raise ValueError(contract_problem)
-            write_execution_evidence(
-                layout,
-                evidence_from_execution(request.execution_request, execution),
-            )
-            layout.revalidate()
-            tracker._update(execution_path=EXECUTION_EVIDENCE_FILE)
-        except RunOwnershipError:
+            self._evidence_store.write_execution(request.execution_request, execution)
+            tracker.record_execution()
+        except EvidenceOwnershipLost:
             raise
         except BaseException as error:  # noqa: BLE001 - interruption must fail closed.
             execution_error = error
@@ -593,15 +578,18 @@ class GuardedWritableOperation:
                 request.execution_request.artifact_directory,
                 artifact_layout=layout,
             )
-            after_budget = InspectionBudget(
-                "writable post-invocation inspection", self._inspection_policy
+            after_inspection = self._workspace_inspector.inspect(
+                repository,
+                operation="writable post-invocation inspection",
+                include_environment=True,
             )
-            after_workspace, after_error = self._capture_workspace(
-                repository, budget=after_budget
-            )
+            after_workspace = after_inspection.snapshot
+            after_error = after_inspection.error
             tracker.revalidate()
-            environment_after = self._capture_environment(
-                repository, budget=after_budget
+            environment_after = self._inspection_environment(
+                repository,
+                after_inspection.environment,
+                error=after_error,
             )
             tracker.revalidate()
             environment_after = _with_workspace_inspection_errors(
@@ -625,11 +613,12 @@ class GuardedWritableOperation:
         post_violations = _merge_violations(
             post_violations, _attempt_evidence_violations(tracker)
         )
-        changed_files, change_error = _changed_files(
+        change_inspection = self._workspace_inspector.changed_files(
             repository,
             request.baseline.head_sha,
-            budget=after_budget,
+            operation="writable post-invocation change inspection",
         )
+        changed_files, change_error = change_inspection.paths, change_inspection.error
         tracker.revalidate()
         if change_error is not None:
             post_violations += (
@@ -731,10 +720,7 @@ class GuardedWritableOperation:
             request.artifact_directory,
             artifact_layout=layout,
         )
-        repository = GitRepository(
-            request.baseline.repository_path,
-            policy=self._inspection_policy,
-        )
+        repository = request.baseline.repository_path
         tracker, environment_before = self._capture_before(
             repository,
             phase=request.phase,
@@ -743,7 +729,7 @@ class GuardedWritableOperation:
         )
         violations = _merge_violations(
             request.safety_violations,
-            _starting_violations(tracker.before_snapshot, request.baseline),
+            evaluate_writable_start(tracker.before_snapshot, request.baseline),
         )
         if not tracker.before_complete or not environment_before.inspection_complete:
             violations = _merge_violations(
@@ -769,7 +755,7 @@ class GuardedWritableOperation:
 
     def _capture_before(
         self,
-        repository: GitRepository,
+        repository: Path,
         *,
         phase: AttemptPhase,
         artifact_directory: Path,
@@ -779,51 +765,57 @@ class GuardedWritableOperation:
             artifact_directory,
             artifact_layout=artifact_layout,
         )
-        record, association_error = _associated_attempt(
-            artifact_directory,
-            phase,
-            artifact_layout=artifact_layout,
-            run_ownership=self._run_ownership,
+        loaded = self._evidence_store.load_writable_attempt(
+            artifact_layout,
+            phase=phase,
         )
-        artifact_layout.revalidate()
-        budget = InspectionBudget(
-            "writable pre-invocation inspection", self._inspection_policy
+        record, association_error = loaded.attempt, loaded.error
+        self._evidence_store.revalidate(artifact_layout)
+        inspection = self._workspace_inspector.inspect(
+            repository,
+            operation="writable pre-invocation inspection",
+            include_environment=True,
         )
-        environment = self._capture_environment(repository, budget=budget)
-        artifact_layout.revalidate()
-        snapshot, error = self._capture_workspace(repository, budget=budget)
-        artifact_layout.revalidate()
+        environment = self._inspection_environment(
+            repository, inspection.environment, error=inspection.error
+        )
+        self._evidence_store.revalidate(artifact_layout)
+        snapshot, error = inspection.snapshot, inspection.error
+        self._evidence_store.revalidate(artifact_layout)
         environment = _with_workspace_inspection_errors(
             environment,
             snapshot=snapshot,
             capture_error=error,
             point="before",
         )
-        metadata = AttemptMetadata() if record is None else record.metadata
-        if error is not None and record is not None:
-            metadata = replace(metadata, before_workspace_error=error)
         tracker = _AttemptTracker(
             artifact_directory,
             artifact_layout,
             record,
             snapshot,
             error,
-            self._run_ownership,
+            self._evidence_store,
         )
         if association_error is not None:
             tracker.evidence_errors.append(association_error)
-        tracker._update(
-            before_workspace_fingerprint=(
-                None if snapshot is None else snapshot.fingerprint
-            ),
-            metadata=metadata,
-        )
+        if tracker.record is not None:
+            try:
+                tracker.record = self._evidence_store.record_before(
+                    tracker.record,
+                    fingerprint=None if snapshot is None else snapshot.fingerprint,
+                    error=error,
+                )
+            except BaseException as update_error:  # noqa: BLE001 - fail closed.
+                tracker.revalidate()
+                tracker.evidence_errors.append(
+                    f"attempt-ledger: {type(update_error).__name__}: {update_error}"
+                )
         return tracker, environment
 
     def _audit_without_invocation(
         self,
         *,
-        repository: GitRepository,
+        repository: Path,
         tracker: _AttemptTracker,
         environment_before: WorkspaceEnvironmentSnapshot,
         phase: AttemptPhase,
@@ -869,15 +861,16 @@ class GuardedWritableOperation:
                 failure_message=failure_message,
             )
 
-        budget = InspectionBudget(
-            "writable rejected-operation consistency inspection",
-            self._inspection_policy,
+        inspection = self._workspace_inspector.inspect(
+            repository,
+            operation="writable rejected-operation consistency inspection",
+            include_environment=True,
         )
-        after_workspace, after_error = self._capture_workspace(
-            repository, budget=budget
-        )
+        after_workspace, after_error = inspection.snapshot, inspection.error
         tracker.revalidate()
-        environment_after = self._capture_environment(repository, budget=budget)
+        environment_after = self._inspection_environment(
+            repository, inspection.environment, error=after_error
+        )
         tracker.revalidate()
         environment_after = _with_workspace_inspection_errors(
             environment_after,
@@ -899,9 +892,12 @@ class GuardedWritableOperation:
         violations = _merge_violations(
             violations, _attempt_evidence_violations(tracker)
         )
-        changed_files, change_error = _changed_files(
-            repository, baseline.head_sha, budget=budget
+        change_inspection = self._workspace_inspector.changed_files(
+            repository,
+            baseline.head_sha,
+            operation="writable rejected-operation change inspection",
         )
+        changed_files, change_error = change_inspection.paths, change_inspection.error
         tracker.revalidate()
         if change_error is not None:
             violations += (
@@ -923,33 +919,20 @@ class GuardedWritableOperation:
             failure_message=failure_message,
         )
 
-    def _capture_environment(
+    def _inspection_environment(
         self,
-        repository: GitRepository,
+        repository: Path,
+        environment: WorkspaceEnvironmentSnapshot | None,
         *,
-        budget: InspectionBudget,
+        error: str | None,
     ) -> WorkspaceEnvironmentSnapshot:
-        try:
-            return capture_workspace_environment_snapshot(
-                repository.path, budget=budget
-            )
-        except BaseException as error:  # noqa: BLE001 - interruption evidence fails closed.
-            return WorkspaceEnvironmentSnapshot(
-                repository_path=repository.path.absolute(),
-                environments=(),
-                inspection_errors=(f"scanner: {type(error).__name__}: {error}",),
-            )
-
-    def _capture_workspace(
-        self,
-        repository: GitRepository,
-        *,
-        budget: InspectionBudget,
-    ) -> tuple[WorkspaceSnapshot | None, str | None]:
-        try:
-            return WorkspaceSnapshot.capture(repository, budget=budget), None
-        except BaseException as error:  # noqa: BLE001 - interruption evidence fails closed.
-            return None, f"{type(error).__name__}: {error}"
+        if environment is not None:
+            return environment
+        return WorkspaceEnvironmentSnapshot(
+            repository_path=repository.absolute(),
+            environments=(),
+            inspection_errors=(error or "workspace environment inspection missing",),
+        )
 
     def _compare_environment(
         self,
@@ -986,7 +969,7 @@ class GuardedWritableOperation:
                 phase=phase,
             )
             tracker.revalidate()
-        except (AgentContractError, RunOwnershipError):
+        except (AgentContractError, EvidenceOwnershipLost):
             raise
         except BaseException as error:  # noqa: BLE001 - post evidence must fail closed.
             detail = f"workspace-guard-comparison: {type(error).__name__}: {error}"
@@ -1011,23 +994,19 @@ class GuardedWritableOperation:
     ) -> WorkspaceGuardInspection:
         if tracker.record is None:
             return _with_guard_evidence_errors(inspection, tracker.evidence_errors)
-        path = tracker.artifact_layout.path(WORKSPACE_GUARD_FILE)
-        self._validate_run_artifacts(
-            path.parent,
-            artifact_layout=tracker.artifact_layout,
-        )
-        persisted = replace(inspection, artifact_path=path)
-        persisted = _with_guard_evidence_errors(persisted, tracker.evidence_errors)
+        persisted = _with_guard_evidence_errors(inspection, tracker.evidence_errors)
         try:
-            write_workspace_guard_inspection(persisted)
-            tracker.revalidate()
+            return self._evidence_store.write_workspace_guard(
+                tracker.artifact_layout,
+                tracker.record,
+                persisted,
+            )
         except BaseException as error:  # noqa: BLE001 - audit failure must fail closed.
             tracker.revalidate()
             tracker.evidence_errors.append(
                 f"workspace-guard-artifact: {type(error).__name__}: {error}"
             )
             return _with_guard_evidence_errors(inspection, tracker.evidence_errors)
-        return persisted
 
     def _validate_run_artifacts(
         self,
@@ -1036,10 +1015,7 @@ class GuardedWritableOperation:
         artifact_layout: AttemptArtifactLayout | None = None,
     ) -> None:
         if artifact_layout is not None:
-            artifact_layout.revalidate()
-        if self._run_ownership is None:
-            return
-        self._run_ownership.validate_descendant(artifact_directory)
+            self._evidence_store.revalidate(artifact_layout)
 
     def _executor_capability_problem(
         self, request: AgentExecutionRequest[TaskResult]
@@ -1155,42 +1131,11 @@ def _validate_common_request(
         raise TypeError("baseline must be a WritableBaseline.")
 
 
-def _associated_attempt(
-    artifact_directory: Path,
-    phase: AttemptPhase,
-    *,
-    artifact_layout: AttemptArtifactLayout,
-    run_ownership: RunOwnership | None = None,
-) -> tuple[AttemptRecord | None, str | None]:
-    run_dir = artifact_directory.parent.parent
-    expected = artifact_directory.resolve()
-    try:
-        matches = tuple(
-            record
-            for record in load_attempt_records(
-                run_dir,
-                run_ownership=run_ownership,
-            )
-            if record.artifact_directory.resolve() == expected
-        )
-    except RunOwnershipError:
-        raise
-    except BaseException as error:  # noqa: BLE001 - association evidence fails closed.
-        return None, f"attempt-association: {type(error).__name__}: {error}"
-    if len(matches) != 1:
-        return None, "attempt-association: artifact directory has no unique attempt"
-    record = replace(matches[0], artifact_layout=artifact_layout)
-    if record.phase is not phase:
-        return None, "attempt-association: attempt phase does not match the request"
-    if record.status is not AttemptStatus.STARTED:
-        return None, "attempt-association: guarded execution requires a started attempt"
-    return record, None
-
-
-def _starting_violations(
+def evaluate_writable_start(
     snapshot: WorkspaceSnapshot | None,
     baseline: WritableBaseline,
 ) -> tuple[WritableSafetyViolation, ...]:
+    """Evaluate trusted workspace facts without Git or filesystem access."""
     if snapshot is None:
         return ()
     changes = list(
@@ -1288,21 +1233,6 @@ def _with_workspace_inspection_errors(
             for error in snapshot.inspection_errors
         )
     return replace(environment, inspection_errors=tuple(dict.fromkeys(errors)))
-
-
-def _changed_files(
-    repository: GitRepository,
-    baseline_sha: str,
-    *,
-    budget: InspectionBudget,
-) -> tuple[tuple[str, ...], str | None]:
-    try:
-        return (
-            changed_files_including_untracked(repository, baseline_sha, budget=budget),
-            None,
-        )
-    except (OSError, RuntimeError, ValueError) as error:
-        return (), f"{type(error).__name__}: {error}"
 
 
 def _workspace_unchanged(

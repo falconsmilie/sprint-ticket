@@ -8,6 +8,8 @@ from ...config import AppConfig
 from ...implementation import ImplementationStageResult, run_implementation_stage
 from ...models import StageOutcome, StopCategory, WorkflowState
 from ..agent_execution import AgentExecutor
+from ..ports.evidence import GuardedEvidenceStore
+from ..ports.workspace import WorkspaceInspector
 from .contracts import (
     StageContext,
     StageDecision,
@@ -20,6 +22,8 @@ from .contracts import (
 class ImplementationStageHandler:
     config: AppConfig
     agent_executor: AgentExecutor
+    workspace_inspector: WorkspaceInspector
+    evidence_store: GuardedEvidenceStore
 
     def handle(self, context: StageContext) -> StageDecision:
         if context.run_record.state is WorkflowState.PREPARED:
@@ -30,6 +34,8 @@ class ImplementationStageHandler:
             self.config,
             context.run_dir,
             agent_executor=self.agent_executor,
+            workspace_inspector=self.workspace_inspector,
+            evidence_store=self.evidence_store,
             attempt_record=context.require_attempt(),
             clock=context.clock,
             run_ownership=context.run_ownership,

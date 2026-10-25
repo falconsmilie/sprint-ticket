@@ -47,6 +47,87 @@ FILESYSTEM_MODULES = frozenset(
 FLAT_GIT_MODULES = frozenset(
     {f"{PACKAGE}.git", f"{PACKAGE}.git_safety", f"{PACKAGE}.workspace_guard"}
 )
+FLAT_CONCRETE_RUNTIME_MODULES = frozenset(
+    {
+        *FLAT_GIT_MODULES,
+        f"{PACKAGE}.attempts",
+        f"{PACKAGE}.execution_evidence",
+        f"{PACKAGE}.persistence",
+        f"{PACKAGE}.process_supervision",
+        f"{PACKAGE}.run_ownership",
+        f"{PACKAGE}.verification_capture",
+    }
+)
+PROTECTED_RUNTIME_BOUNDARY_MODULES = frozenset(
+    {
+        f"{PACKAGE}.application.guarded_writable_operation",
+        f"{PACKAGE}.application.handoff_acceptance",
+    }
+)
+VERIFICATION_POLICY_MODULES = frozenset({f"{PACKAGE}.verification"})
+LEGACY_APPLICATION_RUNTIME_MODULES = frozenset(
+    {
+        f"{PACKAGE}.application.agent_execution",
+        f"{PACKAGE}.application.lifecycle.contracts",
+        f"{PACKAGE}.application.lifecycle.correction",
+        f"{PACKAGE}.application.lifecycle.handlers",
+        f"{PACKAGE}.application.lifecycle.implementation",
+        f"{PACKAGE}.application.lifecycle.preparation",
+        f"{PACKAGE}.application.lifecycle.progress",
+        f"{PACKAGE}.application.lifecycle.reporting",
+        f"{PACKAGE}.application.lifecycle.resume",
+        f"{PACKAGE}.application.lifecycle.review",
+        f"{PACKAGE}.application.lifecycle.verification",
+        f"{PACKAGE}.application.ports.handoff",
+        f"{PACKAGE}.application.ports.handoff_evidence",
+        f"{PACKAGE}.application.ports.reporting",
+    }
+)
+CONCRETE_RUNTIME_SYMBOLS = frozenset(
+    {
+        "GitRepository",
+        "WorkspaceSnapshot",
+        "atomic_write_bytes",
+        "atomic_write_json",
+        "atomic_write_text",
+        "exclusive_write_bytes",
+        "exclusive_write_text",
+        "read_json",
+        "read_json_object",
+        "run_owned_process",
+        "SubprocessVerificationRunner",
+    }
+)
+_ALLOWED_PROTECTED_IMPORTS = frozenset(
+    {
+        (f"{PACKAGE}.persistence", "timestamp_now"),
+    }
+)
+_FILESYSTEM_CALL_NAMES = frozenset(
+    {
+        "chmod",
+        "exists",
+        "glob",
+        "is_dir",
+        "is_file",
+        "iterdir",
+        "lstat",
+        "mkdir",
+        "open",
+        "read_bytes",
+        "read_text",
+        "rename",
+        "replace",
+        "resolve",
+        "rglob",
+        "rmdir",
+        "stat",
+        "touch",
+        "unlink",
+        "write_bytes",
+        "write_text",
+    }
+)
 FLAT_DOMAIN_MODULES = frozenset(
     {
         f"{PACKAGE}.models",
@@ -202,9 +283,56 @@ def _edge_violation(edge: ImportEdge, rule: str, detail: str) -> Violation:
     )
 
 
+def _has_protected_runtime_boundary(module: str) -> bool:
+    if module in PROTECTED_RUNTIME_BOUNDARY_MODULES:
+        return True
+    return (
+        module.startswith(f"{PACKAGE}.application.")
+        and module not in LEGACY_APPLICATION_RUNTIME_MODULES
+    )
+
+
 def _import_violations(edge: ImportEdge) -> list[Violation]:
     violations: list[Violation] = []
     layer = _source_layer(edge.importer)
+
+    if _has_protected_runtime_boundary(edge.importer):
+        forbidden_module = (
+            _targets_any_module(edge, FLAT_CONCRETE_RUNTIME_MODULES)
+            or edge.imported_module == "subprocess"
+        )
+        allowed = (edge.imported_module, edge.symbol) in _ALLOWED_PROTECTED_IMPORTS
+        concrete_symbol = edge.symbol in CONCRETE_RUNTIME_SYMBOLS and not any(
+            _matches_module(target, f"{PACKAGE}.application.ports")
+            for target in _target_modules(edge)
+        )
+        if (forbidden_module and not allowed) or concrete_symbol:
+            violations.append(
+                _edge_violation(
+                    edge,
+                    "application_runtime_adapter_import",
+                    "protected application policy must depend on application ports",
+                )
+            )
+
+    if edge.importer in VERIFICATION_POLICY_MODULES and (
+        edge.imported_module == "subprocess"
+        or _targets_any_module(
+            edge,
+            {
+                f"{PACKAGE}.process_supervision",
+                f"{PACKAGE}.infrastructure.verification",
+            },
+        )
+        or edge.symbol == "SubprocessVerificationRunner"
+    ):
+        violations.append(
+            _edge_violation(
+                edge,
+                "verification_execution_adapter_import",
+                "verification policy must use its application execution port",
+            )
+        )
 
     if edge.symbol is not None and edge.symbol.startswith("_"):
         violations.append(
@@ -351,7 +479,159 @@ def violations_for_source(
                     detail="domain and application code must use provider-neutral names",
                 )
             )
+    if _has_protected_runtime_boundary(module):
+        violations.extend(_protected_source_violations(source, module))
     return tuple(violations)
+
+
+def _protected_source_violations(source: str, module: str) -> list[Violation]:
+    tree = ast.parse(source, filename=module)
+    pathlib_names: set[str] = set()
+    os_names: set[str] = set()
+    importlib_names: set[str] = set()
+    dynamic_import_names: set[str] = {"__import__"}
+    filesystem_function_names: set[str] = {"open"}
+    path_values: set[str] = set()
+    violations: list[Violation] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if alias.name == "pathlib":
+                    pathlib_names.add(local)
+                if alias.name == "os":
+                    os_names.add(local)
+                if alias.name == "importlib":
+                    importlib_names.add(local)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "pathlib":
+                pathlib_names.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name in {"Path", "PosixPath", "WindowsPath"}
+                )
+            elif node.module == "importlib":
+                dynamic_import_names.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "import_module"
+                )
+            elif node.module == "os":
+                filesystem_function_names.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name in _FILESYSTEM_CALL_NAMES
+                )
+            elif node.module == "builtins":
+                filesystem_function_names.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "open"
+                )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if value is not None and _is_path_expression(
+                value, pathlib_names, path_values
+            ):
+                path_values.update(
+                    target.id for target in targets if isinstance(target, ast.Name)
+                )
+            local_targets = {
+                target.id for target in targets if isinstance(target, ast.Name)
+            }
+            if isinstance(value, ast.Name):
+                if value.id in dynamic_import_names:
+                    dynamic_import_names.update(local_targets)
+                if value.id in filesystem_function_names:
+                    filesystem_function_names.update(local_targets)
+            elif isinstance(value, ast.Attribute):
+                if (
+                    isinstance(value.value, ast.Name)
+                    and value.value.id in importlib_names
+                    and value.attr == "import_module"
+                ):
+                    dynamic_import_names.update(local_targets)
+                if value.attr in _FILESYSTEM_CALL_NAMES and (
+                    isinstance(value.value, ast.Name)
+                    and (value.value.id in path_values or value.value.id in os_names)
+                    or _is_path_expression(value.value, pathlib_names, path_values)
+                ):
+                    filesystem_function_names.update(local_targets)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and (
+                node.func.id in dynamic_import_names
+                or node.func.id in filesystem_function_names
+            ):
+                rule = (
+                    "dynamic_import_bypass"
+                    if node.func.id in dynamic_import_names
+                    else "application_filesystem_io"
+                )
+                violations.append(
+                    Violation(
+                        rule,
+                        module,
+                        None,
+                        node.func.id,
+                        node.lineno,
+                        "protected application policy cannot perform runtime loading or I/O",
+                    )
+                )
+            if isinstance(node.func, ast.Attribute):
+                owner = node.func.value
+                if (
+                    isinstance(owner, ast.Name)
+                    and owner.id in importlib_names
+                    and node.func.attr == "import_module"
+                ):
+                    violations.append(
+                        Violation(
+                            "dynamic_import_bypass",
+                            module,
+                            None,
+                            "import_module",
+                            node.lineno,
+                            "dynamic imports cannot bypass the runtime boundary",
+                        )
+                    )
+                if node.func.attr in _FILESYSTEM_CALL_NAMES and (
+                    isinstance(owner, ast.Name)
+                    and (owner.id in path_values or owner.id in os_names)
+                    or _is_path_expression(owner, pathlib_names, path_values)
+                ):
+                    violations.append(
+                        Violation(
+                            "application_filesystem_io",
+                            module,
+                            None,
+                            node.func.attr,
+                            node.lineno,
+                            "protected application policy cannot perform filesystem I/O",
+                        )
+                    )
+    return violations
+
+
+def _is_path_expression(
+    node: ast.expr,
+    pathlib_names: set[str],
+    path_values: set[str],
+) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in pathlib_names or node.id in path_values
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _is_path_expression(node.left, pathlib_names, path_values)
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name):
+            return node.func.id in pathlib_names
+        return (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in pathlib_names
+            and node.func.attr == "Path"
+        )
+    return False
 
 
 def scan_package(package_root: Path) -> tuple[Violation, ...]:

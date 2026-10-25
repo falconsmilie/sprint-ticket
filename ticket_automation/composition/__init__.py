@@ -7,7 +7,11 @@ from .providers import (
 from .root import (
     prepare_production_agents,
     production_agent_executor_factory,
+    production_evidence_store,
     production_final_patch_capture,
+    production_handoff_evidence_store,
+    production_verification_runner,
+    production_workspace_inspector_factory,
 )
 
 __all__ = [
@@ -15,5 +19,9 @@ __all__ = [
     "prepare_agent_providers",
     "prepare_production_agents",
     "production_agent_executor_factory",
+    "production_evidence_store",
     "production_final_patch_capture",
+    "production_handoff_evidence_store",
+    "production_verification_runner",
+    "production_workspace_inspector_factory",
 ]

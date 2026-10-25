@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .application.ports.inspection import InspectionIncomplete
 from .process_output import BinaryProcessResult
 from .process_supervision import ProcessCleanupEvidence, run_owned_process
 
@@ -76,7 +77,7 @@ class InspectionBudget:
 
 
 @dataclass(frozen=True)
-class InspectionFailure(RuntimeError):
+class InspectionFailure(InspectionIncomplete):
     operation: str
     step: str
     limit_seconds: float

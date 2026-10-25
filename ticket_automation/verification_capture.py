@@ -5,52 +5,19 @@ from __future__ import annotations
 import hashlib
 import tempfile
 import threading
-from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
 
+from .application.ports.verification import (
+    OutputLimitReason,
+    VerificationStreamCapture,
+)
 from .config import VerificationOutputSettings
 from .persistence import atomic_copy_file
 
 
-class OutputLimitReason(StrEnum):
-    COMMAND = "COMMAND_OUTPUT_LIMIT_EXCEEDED"
-    ROUND = "ROUND_OUTPUT_LIMIT_EXCEEDED"
-
-
 class VerificationCaptureError(OSError):
     """Raised when attempt-owned output cannot be opened or finalized."""
-
-
-@dataclass(frozen=True)
-class VerificationStreamCapture:
-    path: str
-    retained_bytes: int
-    sha256: str
-    observed_bytes: int
-    raw_complete: bool
-    raw_truncated: bool
-    capture_failure: str | None
-    excerpt: str
-    excerpt_truncated: bool
-    excerpt_max_bytes: int
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "artifact": {
-                "path": self.path,
-                "retained_bytes": self.retained_bytes,
-                "sha256": self.sha256,
-            },
-            "observed_bytes": self.observed_bytes,
-            "raw_complete": self.raw_complete,
-            "raw_truncated": self.raw_truncated,
-            "capture_failure": self.capture_failure,
-            "excerpt": self.excerpt,
-            "excerpt_truncated": self.excerpt_truncated,
-            "excerpt_max_bytes": self.excerpt_max_bytes,
-        }
 
 
 class VerificationRoundOutputBudget:

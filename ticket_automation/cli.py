@@ -7,7 +7,11 @@ from pathlib import Path
 from .composition import (
     prepare_production_agents,
     production_agent_executor_factory,
+    production_evidence_store,
     production_final_patch_capture,
+    production_handoff_evidence_store,
+    production_verification_runner,
+    production_workspace_inspector_factory,
 )
 from .config import (
     ConfigError,
@@ -138,6 +142,10 @@ def _handle_run(args: argparse.Namespace) -> int:
             agent_executor_factory=providers,
             final_patch_capture=production_final_patch_capture(),
             report_publisher=FilesystemTerminalReportPublisher(),
+            verification_runner=production_verification_runner(),
+            workspace_inspector_factory=production_workspace_inspector_factory(),
+            evidence_store=production_evidence_store(),
+            handoff_evidence_store=production_handoff_evidence_store(),
         )
     except TicketInputError as error:
         print(f"Ticket input error: {error}", file=sys.stderr)
@@ -183,6 +191,10 @@ def _handle_resume(args: argparse.Namespace) -> int:
             agent_executor_factory=production_agent_executor_factory(),
             final_patch_capture=production_final_patch_capture(),
             report_publisher=FilesystemTerminalReportPublisher(),
+            verification_runner=production_verification_runner(),
+            workspace_inspector_factory=production_workspace_inspector_factory(),
+            evidence_store=production_evidence_store(),
+            handoff_evidence_store=production_handoff_evidence_store(),
         )
     except RunError as error:
         print(f"Run error: {error}", file=sys.stderr)

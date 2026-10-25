@@ -9,10 +9,15 @@ from pathlib import Path
 
 import pytest
 
-import ticket_automation.application.guarded_writable_operation as guarded_module
 import ticket_automation.attempts as attempts_module
+import ticket_automation.infrastructure.evidence as evidence_adapter_module
 from tests.fake_agent_executor import InMemoryAgentExecutor
-from tests.helpers import GIT, create_git_repo, run_git
+from tests.helpers import (
+    GIT,
+    create_git_repo,
+    make_guarded_writable_operation,
+    run_git,
+)
 from ticket_automation.application.agent_execution import (
     CORRECTION_RESULT_CONTRACT,
     IMPLEMENTATION_RESULT_CONTRACT,
@@ -33,7 +38,6 @@ from ticket_automation.application.agent_execution import (
     required_execution_capabilities,
 )
 from ticket_automation.application.guarded_writable_operation import (
-    GuardedWritableOperation,
     GuardedWritableRejectionRequest,
     GuardedWritableRequest,
     WritableAudit,
@@ -61,6 +65,8 @@ from ticket_automation.task_result_codecs import encode_implementation_result
 
 _PROVIDER_ID = ProviderId("guard-matrix")
 _NOW = datetime(2026, 9, 22, 10, 0, tzinfo=UTC)
+
+GuardedWritableOperation = make_guarded_writable_operation
 
 
 class MatrixExecutor:
@@ -478,7 +484,7 @@ def test_guard_artifact_persistence_failure_stops_successful_execution(
         raise OSError("audit destination unavailable")
 
     monkeypatch.setattr(
-        guarded_module, "write_workspace_guard_inspection", fail_persistence
+        evidence_adapter_module, "write_workspace_guard_inspection", fail_persistence
     )
 
     outcome = GuardedWritableOperation(MatrixExecutor("tracked-success")).execute(
@@ -510,7 +516,7 @@ def test_guard_artifact_success_is_written_exactly_once(
         AgentTaskKind.IMPLEMENTATION,
         AttemptPhase.IMPLEMENTING,
     )
-    original_write = guarded_module.write_workspace_guard_inspection
+    original_write = evidence_adapter_module.write_workspace_guard_inspection
     written = []
 
     def record_write(inspection):
@@ -518,7 +524,7 @@ def test_guard_artifact_success_is_written_exactly_once(
         original_write(inspection)
 
     monkeypatch.setattr(
-        guarded_module,
+        evidence_adapter_module,
         "write_workspace_guard_inspection",
         record_write,
     )
@@ -553,7 +559,7 @@ def test_pre_execution_attempt_evidence_failure_prevents_invocation(
         del args, kwargs
         raise OSError("attempt ledger unavailable")
 
-    monkeypatch.setattr(guarded_module, "update_attempt", fail_update)
+    monkeypatch.setattr(evidence_adapter_module, "update_attempt", fail_update)
 
     outcome = GuardedWritableOperation(executor).execute(request)
 
@@ -631,14 +637,16 @@ def test_interrupt_while_recording_start_returns_a_typed_uncertain_outcome(
         AgentTaskKind.IMPLEMENTATION,
         AttemptPhase.IMPLEMENTING,
     )
-    real_update = guarded_module.update_attempt
+    real_update = evidence_adapter_module.update_attempt
 
     def interrupt_start_update(record, **changes):
         if changes.get("process_started") is True:
             raise KeyboardInterrupt("interrupted while recording process start")
         return real_update(record, **changes)
 
-    monkeypatch.setattr(guarded_module, "update_attempt", interrupt_start_update)
+    monkeypatch.setattr(
+        evidence_adapter_module, "update_attempt", interrupt_start_update
+    )
 
     outcome = GuardedWritableOperation(MatrixExecutor("tracked-success")).execute(
         request
@@ -818,7 +826,7 @@ def test_interrupt_during_non_start_attempt_update_returns_safety_evidence(
         AttemptPhase.IMPLEMENTING,
     )
     executor = MatrixExecutor("tracked-success")
-    real_update = guarded_module.update_attempt
+    real_update = evidence_adapter_module.update_attempt
     interrupted = False
 
     def interrupt_evidence_update(record, **changes):
@@ -828,7 +836,9 @@ def test_interrupt_during_non_start_attempt_update_returns_safety_evidence(
             raise interruption_type(f"interrupted while recording {field_name}")
         return real_update(record, **changes)
 
-    monkeypatch.setattr(guarded_module, "update_attempt", interrupt_evidence_update)
+    monkeypatch.setattr(
+        evidence_adapter_module, "update_attempt", interrupt_evidence_update
+    )
 
     outcome = GuardedWritableOperation(executor).execute(request)
 
@@ -878,7 +888,7 @@ def test_interrupt_during_post_snapshot_is_captured_as_safety_evidence(
         return real_capture(target, budget=budget, policy=policy)
 
     monkeypatch.setattr(
-        guarded_module.WorkspaceSnapshot,
+        WorkspaceSnapshot,
         "capture",
         staticmethod(interrupt_second_capture),
     )
@@ -1138,41 +1148,36 @@ def test_post_invocation_inspection_cannot_redirect_attempt_evidence(
             original_record = moved / "attempt.json"
 
     operation = GuardedWritableOperation(MatrixExecutor("tracked-success"))
-    if inspection == "workspace":
-        original = operation._capture_workspace
+    if inspection in {"workspace", "environment"}:
+        original = operation._workspace_inspector.inspect
         calls = 0
 
-        def capture_workspace(repository, *, budget):
+        def inspect_workspace(repository, *, operation, include_environment):
             nonlocal calls
-            result = original(repository, budget=budget)
+            result = original(
+                repository,
+                operation=operation,
+                include_environment=include_environment,
+            )
             calls += 1
             if calls == 2:
                 replace_attempt_storage()
             return result
 
-        monkeypatch.setattr(operation, "_capture_workspace", capture_workspace)
-    elif inspection == "environment":
-        original = operation._capture_environment
-        calls = 0
-
-        def capture_environment(repository, *, budget):
-            nonlocal calls
-            result = original(repository, budget=budget)
-            calls += 1
-            if calls == 2:
-                replace_attempt_storage()
-            return result
-
-        monkeypatch.setattr(operation, "_capture_environment", capture_environment)
+        monkeypatch.setattr(
+            operation._workspace_inspector, "inspect", inspect_workspace
+        )
     else:
-        original = guarded_module._changed_files
+        original = operation._workspace_inspector.changed_files
 
-        def changed_files(repository, baseline_sha, *, budget):
-            result = original(repository, baseline_sha, budget=budget)
+        def changed_files(repository, baseline_sha, *, operation):
+            result = original(repository, baseline_sha, operation=operation)
             replace_attempt_storage()
             return result
 
-        monkeypatch.setattr(guarded_module, "_changed_files", changed_files)
+        monkeypatch.setattr(
+            operation._workspace_inspector, "changed_files", changed_files
+        )
 
     with pytest.raises(AgentContractError, match="ownership was lost"):
         operation.execute(request)

@@ -28,8 +28,12 @@ from tests.helpers import (
     make_resume_agent_executor_factory,
     make_run_dependencies,
     remove_directory_link,
+    resume_ticket_lifecycle,
     run_git,
+    run_implementation_stage,
     run_test_stage,
+    run_ticket_lifecycle,
+    run_verification_stage,
 )
 from ticket_automation.application.agent_execution import (
     AgentTaskKind,
@@ -53,7 +57,6 @@ from ticket_automation.domain.task_results import (
 )
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
-from ticket_automation.implementation import run_implementation_stage
 from ticket_automation.models import (
     AttemptPhase,
     StageOutcome,
@@ -66,9 +69,7 @@ from ticket_automation.review import run_review_stage
 from ticket_automation.runs import load_run_record, save_run_record
 from ticket_automation.verification import (
     VerificationProcessResult,
-    run_verification_stage,
 )
-from ticket_automation.workflow import resume_ticket_lifecycle, run_ticket_lifecycle
 
 
 def fixed_clock() -> datetime:

@@ -10,6 +10,8 @@ from ...corrections import CorrectionStageResult, run_correction_stage
 from ...failure_classification import TerminalStop
 from ...models import StageOutcome, StopCategory, StopReason, WorkflowState
 from ..agent_execution import AgentExecutor
+from ..ports.evidence import GuardedEvidenceStore
+from ..ports.workspace import WorkspaceInspector
 from .contracts import (
     StageContext,
     StageDecision,
@@ -23,6 +25,8 @@ from .contracts import (
 class CorrectionStageHandler:
     config: AppConfig
     agent_executor: AgentExecutor
+    workspace_inspector: WorkspaceInspector
+    evidence_store: GuardedEvidenceStore
 
     def handle(self, context: StageContext) -> StageDecision:
         record = context.run_record
@@ -58,6 +62,8 @@ class CorrectionStageHandler:
             context.run_dir,
             cause_set=cause_set,
             agent_executor=self.agent_executor,
+            workspace_inspector=self.workspace_inspector,
+            evidence_store=self.evidence_store,
             attempt_record=context.require_attempt(),
             clock=context.clock,
             run_ownership=context.run_ownership,

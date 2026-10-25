@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from ...config import AppConfig
 from ...models import StageOutcome, StopCategory, WorkflowState
 from ...runs import RunError
-from ...verification import VerificationProcessRunner, run_baseline_verification_stage
+from ...verification import run_baseline_verification_stage
+from ..ports.verification import VerificationProcessRunner
+from ..ports.workspace import WorkspaceInspector
 from .contracts import (
     StageContext,
     StageDecision,
@@ -30,7 +32,8 @@ class PreparationFailureResult:
 @dataclass(frozen=True)
 class PreparationStageHandler:
     config: AppConfig
-    process_runner: VerificationProcessRunner | None = None
+    process_runner: VerificationProcessRunner
+    workspace_inspector: WorkspaceInspector
 
     def handle(self, context: StageContext) -> StageDecision:
         attempt = context.require_attempt()
@@ -39,6 +42,7 @@ class PreparationStageHandler:
                 self.config,
                 context.run_dir,
                 process_runner=self.process_runner,
+                workspace_inspector=self.workspace_inspector,
                 attempt_record=attempt,
                 clock=context.clock,
                 run_ownership=context.run_ownership,

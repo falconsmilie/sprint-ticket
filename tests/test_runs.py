@@ -17,6 +17,7 @@ from tests.helpers import (
     create_test_run_snapshot,
     make_config,
     remove_directory_link,
+    resume_ticket_lifecycle,
     run_git,
 )
 from ticket_automation.config import (
@@ -44,7 +45,6 @@ from ticket_automation.runs import (
     sanitize_ticket_id,
     save_run_record,
 )
-from ticket_automation.workflow import resume_ticket_lifecycle
 
 
 def fixed_clock() -> datetime:

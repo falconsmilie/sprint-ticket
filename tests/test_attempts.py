@@ -19,9 +19,14 @@ from tests.helpers import (
     make_agent_executors,
     make_config,
     make_final_patch_capture,
+    make_guarded_writable_operation,
     make_report_publisher,
     make_resume_agent_executor_factory,
     remove_directory_link,
+    resume_ticket_lifecycle,
+    run_correction_stage,
+    run_implementation_stage,
+    run_verification_stage,
 )
 from ticket_automation.application.agent_execution import (
     IMPLEMENTATION_RESULT_CONTRACT,
@@ -35,7 +40,6 @@ from ticket_automation.application.agent_execution import (
     required_execution_capabilities,
 )
 from ticket_automation.application.guarded_writable_operation import (
-    GuardedWritableOperation,
     GuardedWritableRequest,
     WritableBaseline,
     WritableSucceeded,
@@ -57,7 +61,6 @@ from ticket_automation.attempts import (
 from ticket_automation.corrections import (
     CorrectionCauseSet,
     VerificationCorrectionCause,
-    run_correction_stage,
 )
 from ticket_automation.domain.task_results import (
     ImplementationResult,
@@ -65,7 +68,6 @@ from ticket_automation.domain.task_results import (
 )
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
-from ticket_automation.implementation import run_implementation_stage
 from ticket_automation.inspection import InspectionPolicy
 from ticket_automation.models import (
     AttemptPhase,
@@ -82,13 +84,14 @@ from ticket_automation.persistence_codecs import (
 from ticket_automation.review import run_review_stage
 from ticket_automation.run_ownership import RunOwnership, RunOwnershipError
 from ticket_automation.runs import RunError, save_run_record
-from ticket_automation.verification import run_verification_stage
 from ticket_automation.verification_evidence import read_verification_evidence
-from ticket_automation.workflow import resume_ticket_lifecycle
 
 
 def fixed_clock() -> datetime:
     return datetime(2026, 9, 14, 10, 15, tzinfo=UTC)
+
+
+GuardedWritableOperation = make_guarded_writable_operation
 
 
 def test_start_attempt_rejects_a_linked_attempts_root(tmp_path: Path) -> None:

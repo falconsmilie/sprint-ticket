@@ -15,10 +15,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ticket_automation.config import VerificationOutputSettings
+from ticket_automation.infrastructure.verification import SubprocessVerificationRunner
 from ticket_automation.models import VerificationStatus
 from ticket_automation.review import _render_review_prompt
 from ticket_automation.verification import (
-    SubprocessVerificationRunner,
     VerificationCommandResult,
     VerificationErrorKind,
     VerificationProcessCommand,

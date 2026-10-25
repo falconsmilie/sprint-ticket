@@ -10,7 +10,9 @@ from tests.helpers import (
     make_config,
     make_final_patch_capture,
     make_report_publisher,
+    resume_ticket_lifecycle,
     run_test_stage,
+    run_ticket_lifecycle,
 )
 from tests.lifecycle_characterization_fixtures import (
     ScriptedVerificationRunner,
@@ -49,7 +51,6 @@ from ticket_automation.providers.codex_cli.identity import (
 )
 from ticket_automation.runs import create_run_snapshot, load_run_record, save_run_record
 from ticket_automation.verification import run_baseline_verification_stage
-from ticket_automation.workflow import resume_ticket_lifecycle, run_ticket_lifecycle
 
 
 class InMemoryCodexRegistration(CodexCliProviderRegistration):

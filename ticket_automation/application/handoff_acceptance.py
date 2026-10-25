@@ -2,47 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import TypeAlias, final
 
-from ..attempts import (
-    AttemptError,
-    AttemptRecord,
-    StageAttempt,
-    attempt_artifact_layout,
-    load_attempt_records,
-    require_stage_attempt,
-    update_attempt,
-)
-from ..domain.task_results import ResultValidationError, ReviewVerdict
-from ..execution_evidence import read_execution_evidence
-from ..git import GitCommandError, GitRepository
-from ..git_safety import WorkspaceSnapshot
-from ..inspection import InspectionBudget, InspectionFailure
+from ..domain.task_results import ReviewVerdict
 from ..models import (
     PHASE_DEFINITIONS,
     AttemptPhase,
     AttemptStatus,
     StopCategory,
-    VerificationStatus,
     WorkflowState,
-)
-from ..persistence_codecs import (
-    PersistenceCodecError,
-    read_implementation_result,
-    read_review_result,
-)
-from ..run_ownership import RunOwnership, RunOwnershipError
-from ..runs import RunRecord
-from ..verification_evidence import read_verification_source_fingerprint
-from .agent_execution import (
-    EXECUTION_EVIDENCE_FILE,
-    AgentExecutionStatus,
-    AgentTaskKind,
-    InvocationStart,
 )
 from .ports.handoff import (
     FINAL_PATCH_FILE,
@@ -50,98 +21,27 @@ from .ports.handoff import (
     FinalPatchCaptureRequest,
     FinalPatchReference,
 )
+from .ports.handoff_evidence import (
+    HandoffAttemptEvidence,
+    HandoffEvidenceRequest,
+    HandoffEvidenceStore,
+    ReviewHandoffEvidence,
+    VerificationHandoffEvidence,
+)
+from .ports.inspection import InspectionIncomplete
+from .ports.ownership import EvidenceOwnershipLost
+from .ports.workspace import (
+    WorkspaceInspectionFailureKind,
+    WorkspaceInspector,
+    WorkspaceSnapshot,
+)
 
 _PASSING_HANDOFF_MESSAGE = "Final workspace and evidence consistency checks passed."
 _HANDOFF_OUTCOME_SEAL = object()
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_AGENT_TASK_BY_PHASE = {
-    AttemptPhase.IMPLEMENTING: AgentTaskKind.IMPLEMENTATION,
-    AttemptPhase.REVIEWING: AgentTaskKind.REVIEW,
-    AttemptPhase.CORRECTING: AgentTaskKind.CORRECTION,
-}
 
 
-@dataclass(frozen=True)
-class HandoffAcceptanceRequest:
-    run_dir: Path
-    run_record: RunRecord
-    attempt: StageAttempt | None = None
-    run_ownership: RunOwnership | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.run_dir, Path):
-            raise TypeError("run_dir must be a Path.")
-        if not isinstance(self.run_record, RunRecord):
-            raise TypeError("run_record must be a RunRecord.")
-        if self.attempt is not None and not isinstance(self.attempt, StageAttempt):
-            raise TypeError("attempt must be a StageAttempt or None.")
-        if self.run_ownership is not None and not isinstance(
-            self.run_ownership, RunOwnership
-        ):
-            raise TypeError("run_ownership must be a RunOwnership or None.")
-
-
-@dataclass(frozen=True)
-class VerificationHandoffEvidence:
-    attempt_sequence: int
-    before_workspace_fingerprint: str
-    after_workspace_fingerprint: str
-
-    def __post_init__(self) -> None:
-        _validate_attempt_sequence(self.attempt_sequence)
-        _validate_fingerprint(
-            self.before_workspace_fingerprint,
-            field_name="before_workspace_fingerprint",
-        )
-        _validate_fingerprint(
-            self.after_workspace_fingerprint,
-            field_name="after_workspace_fingerprint",
-        )
-
-
-@dataclass(frozen=True)
-class ReviewHandoffEvidence:
-    attempt_sequence: int
-    before_workspace_fingerprint: str | None
-    after_workspace_fingerprint: str | None
-    verdict: ReviewVerdict
-
-    def __post_init__(self) -> None:
-        _validate_attempt_sequence(self.attempt_sequence)
-        _validate_optional_fingerprint(
-            self.before_workspace_fingerprint,
-            field_name="before_workspace_fingerprint",
-        )
-        _validate_optional_fingerprint(
-            self.after_workspace_fingerprint,
-            field_name="after_workspace_fingerprint",
-        )
-        if not isinstance(self.verdict, ReviewVerdict):
-            raise TypeError("verdict must be a ReviewVerdict.")
-
-
-@dataclass(frozen=True)
-class HandoffAttemptEvidence:
-    sequence: int
-    phase: AttemptPhase
-    status: AttemptStatus
-    before_workspace_fingerprint: str | None
-    after_workspace_fingerprint: str | None
-
-    def __post_init__(self) -> None:
-        _validate_attempt_sequence(self.sequence)
-        if not isinstance(self.phase, AttemptPhase):
-            raise TypeError("attempt phase must be an AttemptPhase.")
-        if not isinstance(self.status, AttemptStatus):
-            raise TypeError("attempt status must be an AttemptStatus.")
-        _validate_optional_text(
-            self.before_workspace_fingerprint,
-            field_name="attempt before_workspace_fingerprint",
-        )
-        _validate_optional_text(
-            self.after_workspace_fingerprint,
-            field_name="attempt after_workspace_fingerprint",
-        )
+HandoffAcceptanceRequest = HandoffEvidenceRequest
 
 
 @dataclass(frozen=True)
@@ -169,11 +69,6 @@ class HandoffPolicyRequest:
         ):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name} must be a non-empty string.")
-        if self.workspace is not None and not isinstance(
-            self.workspace,
-            WorkspaceSnapshot,
-        ):
-            raise TypeError("workspace must be a WorkspaceSnapshot or None.")
         if not isinstance(self.attempts, tuple) or any(
             not isinstance(item, HandoffAttemptEvidence) for item in self.attempts
         ):
@@ -268,14 +163,24 @@ class HandoffAcceptanceService:
         self,
         *,
         patch_capture: FinalPatchCapture,
+        workspace_inspector: WorkspaceInspector,
+        evidence_store: HandoffEvidenceStore,
     ) -> None:
         self._patch_capture = patch_capture
+        self._workspace_inspector = workspace_inspector
+        self._evidence_store = evidence_store
 
     def accept(self, request: HandoffAcceptanceRequest) -> HandoffAcceptanceResult:
         run_record = request.run_record
+        evidence_request = HandoffEvidenceRequest(
+            request.run_dir,
+            request.run_record,
+            request.attempt,
+            request.run_ownership,
+        )
         try:
-            _require_owned_handoff_run(request)
-        except RunOwnershipError as error:
+            self._evidence_store.revalidate_run(evidence_request)
+        except EvidenceOwnershipLost as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
                 reason=str(error),
@@ -288,64 +193,37 @@ class HandoffAcceptanceService:
                 reason=request_problem,
                 _seal=_HANDOFF_OUTCOME_SEAL,
             )
-        budget = InspectionBudget(
-            "final handoff inspection",
-            run_record.resolved_policy.inspection,
+        inspection_session = self._workspace_inspector.start_session(
+            "final handoff inspection"
         )
-        repository = GitRepository(
+        initial_inspection = self._workspace_inspector.inspect(
             Path(run_record.target_repository_path),
-            policy=run_record.resolved_policy.inspection,
-            budget=budget,
+            operation="final handoff inspection",
+            include_environment=False,
+            session=inspection_session,
         )
-        try:
-            initial_workspace = WorkspaceSnapshot.capture(repository, budget=budget)
-        except InspectionFailure as error:
-            return HandoffRejected(
-                stop_category=StopCategory.REPOSITORY_UNCERTAIN,
-                reason=(
-                    "Could not inspect the workspace before human handoff: "
-                    f"{type(error).__name__}: {error}"
-                ),
-                _seal=_HANDOFF_OUTCOME_SEAL,
+        initial_workspace = initial_inspection.snapshot
+        if initial_workspace is None:
+            detail = initial_inspection.error or "workspace snapshot unavailable"
+            category = (
+                StopCategory.REPOSITORY_UNCERTAIN
+                if initial_inspection.failure_kind
+                is WorkspaceInspectionFailureKind.INCOMPLETE
+                else StopCategory.SAFETY_VIOLATION
             )
-        except (GitCommandError, OSError, RuntimeError, TypeError, ValueError) as error:
             return HandoffRejected(
-                stop_category=StopCategory.SAFETY_VIOLATION,
+                stop_category=category,
                 reason=(
-                    "Could not inspect the workspace before human handoff: "
-                    f"{type(error).__name__}: {error}"
+                    f"Could not inspect the workspace before human handoff: {detail}"
                 ),
                 _seal=_HANDOFF_OUTCOME_SEAL,
             )
 
         try:
-            if request.attempt is None:
-                # Preserve the established direct-service call shape. Lifecycle
-                # orchestration always supplies the exact controller-owned attempt.
-                reporting_attempt = _load_current_reporting_attempt(
-                    request.run_dir,
-                    run_ownership=request.run_ownership,
-                )
-                update_attempt(
-                    reporting_attempt,
-                    before_workspace_fingerprint=initial_workspace.fingerprint,
-                    run_ownership=request.run_ownership,
-                )
-            else:
-                reporting_attempt = require_stage_attempt(
-                    request.run_dir,
-                    request.attempt,
-                    phase=AttemptPhase.REPORTING,
-                    run_ownership=request.run_ownership,
-                )
-                if (
-                    reporting_attempt.before_workspace_fingerprint
-                    != initial_workspace.fingerprint
-                ):
-                    raise AttemptError(
-                        "Workspace changed after the controller started reporting."
-                    )
-        except (AttemptError, OSError, RuntimeError, TypeError, ValueError) as error:
+            self._evidence_store.bind_reporting_workspace(
+                evidence_request, initial_workspace.fingerprint
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
                 reason=(
@@ -358,12 +236,24 @@ class HandoffAcceptanceService:
             )
 
         try:
-            policy_request = _read_policy_request(
-                request,
+            evidence = self._evidence_store.read(evidence_request)
+            policy_request = HandoffPolicyRequest(
+                repository_path=Path(run_record.target_repository_path),
+                expected_branch=run_record.starting_branch,
+                expected_head_sha=run_record.baseline_sha,
+                current_correction_round=run_record.current_correction_round,
+                max_correction_rounds=run_record.max_correction_rounds,
+                current_review_round=run_record.current_review_round,
                 workspace=initial_workspace,
+                attempts=evidence.attempts,
+                verification=evidence.verification,
+                review=evidence.review,
+                attempt_problem=evidence.attempt_problem,
+                verification_problem=evidence.verification_problem,
+                review_problem=evidence.review_problem,
             )
-            _require_owned_handoff_run(request)
-        except RunOwnershipError as error:
+            self._evidence_store.revalidate_run(evidence_request)
+        except EvidenceOwnershipLost as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
                 reason=str(error),
@@ -384,25 +274,43 @@ class HandoffAcceptanceService:
         assert policy_request.verification is not None
         assert policy_request.review is not None
         try:
-            _require_owned_handoff_run(request)
+            self._evidence_store.revalidate_run(evidence_request)
             patch = self._patch_capture.capture(
                 FinalPatchCaptureRequest(
-                    repository_path=repository.path,
+                    repository_path=Path(run_record.target_repository_path),
                     baseline_sha=run_record.baseline_sha,
                     destination=request.run_dir / FINAL_PATCH_FILE,
                     run_ownership=request.run_ownership,
-                    inspection_budget=budget,
+                    inspection_budget=inspection_session,
                 )
             )
-            _require_owned_handoff_run(request)
+            self._evidence_store.revalidate_run(evidence_request)
             _validate_captured_patch(
                 patch,
                 expected_destination=request.run_dir / FINAL_PATCH_FILE,
-                run_ownership=request.run_ownership,
             )
-            final_workspace = WorkspaceSnapshot.capture(repository, budget=budget)
-            _require_owned_handoff_run(request)
-        except InspectionFailure as error:
+            self._evidence_store.validate_final_patch(
+                evidence_request,
+                patch,
+                expected_destination=request.run_dir / FINAL_PATCH_FILE,
+            )
+            final_inspection = self._workspace_inspector.inspect(
+                Path(run_record.target_repository_path),
+                operation="final handoff post-capture inspection",
+                include_environment=False,
+                session=inspection_session,
+            )
+            final_workspace = final_inspection.snapshot
+            if final_workspace is None:
+                detail = final_inspection.error or "workspace snapshot unavailable"
+                if (
+                    final_inspection.failure_kind
+                    is WorkspaceInspectionFailureKind.INCOMPLETE
+                ):
+                    raise InspectionIncomplete(detail)
+                raise RuntimeError(detail)
+            self._evidence_store.revalidate_run(evidence_request)
+        except InspectionIncomplete as error:
             return HandoffRejected(
                 stop_category=StopCategory.REPOSITORY_UNCERTAIN,
                 reason=(
@@ -413,7 +321,7 @@ class HandoffAcceptanceService:
                 final_workspace=None,
                 _seal=_HANDOFF_OUTCOME_SEAL,
             )
-        except (GitCommandError, OSError, RuntimeError, TypeError, ValueError) as error:
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
             return HandoffRejected(
                 stop_category=StopCategory.SAFETY_VIOLATION,
                 reason=(
@@ -619,190 +527,11 @@ def evaluate_handoff_policy(
     return None
 
 
-def _read_policy_request(
-    request: HandoffAcceptanceRequest,
-    *,
-    workspace: WorkspaceSnapshot,
-) -> HandoffPolicyRequest:
-    run_record = request.run_record
-    attempt_problem: str | None = None
-    verification_problem: str | None = None
-    review_problem: str | None = None
-    verification: VerificationHandoffEvidence | None = None
-    review: ReviewHandoffEvidence | None = None
-    try:
-        attempt_records = load_attempt_records(
-            request.run_dir,
-            run_ownership=request.run_ownership,
-        )
-        attempts = tuple(_handoff_attempt_evidence(item) for item in attempt_records)
-        attempt_problem = _agent_execution_evidence_problem(
-            request.run_dir,
-            run_record,
-            attempt_records,
-            run_ownership=request.run_ownership,
-        )
-    except (AttemptError, OSError, TypeError, ValueError) as error:
-        attempt_records = ()
-        attempts = ()
-        attempt_problem = f"Attempt evidence is invalid before human handoff: {error}"
-    if attempt_problem is None:
-        verification_attempt = _latest_attempt(attempts, AttemptPhase.VERIFYING)
-        if verification_attempt is None:
-            verification_problem = (
-                "Deterministic verification evidence is not passing: missing evidence."
-            )
-        elif verification_attempt.status is not AttemptStatus.COMPLETED:
-            verification_problem = "Deterministic verification evidence is incomplete."
-        else:
-            try:
-                source_fingerprint = read_verification_source_fingerprint(
-                    request.run_dir,
-                    run_record,
-                    expected_statuses=frozenset({VerificationStatus.PASS}),
-                    verification_commands=(
-                        run_record.resolved_policy.verification_commands
-                    ),
-                    require_all_commands_pass=True,
-                    require_authoritative_pass=True,
-                    expected_command_cwd=Path(run_record.target_repository_path),
-                    expected_attempt_sequence=verification_attempt.sequence,
-                    expected_round_index=run_record.current_correction_round,
-                    run_ownership=request.run_ownership,
-                )
-                verification = VerificationHandoffEvidence(
-                    attempt_sequence=verification_attempt.sequence,
-                    before_workspace_fingerprint=(
-                        verification_attempt.before_workspace_fingerprint
-                    ),
-                    after_workspace_fingerprint=source_fingerprint,
-                )
-            except (TypeError, ValueError) as error:
-                verification_problem = (
-                    "Deterministic verification evidence is not passing: " + str(error)
-                )
-    if attempt_problem is None:
-        review_attempt = _latest_attempt(attempts, AttemptPhase.REVIEWING)
-        if review_attempt is None:
-            review_problem = "Final independent review evidence is missing."
-        elif review_attempt.status is not AttemptStatus.COMPLETED:
-            review_problem = "Final independent review evidence is incomplete."
-        else:
-            try:
-                result = read_review_result(
-                    request.run_dir,
-                    next(
-                        item
-                        for item in attempt_records
-                        if item.sequence == review_attempt.sequence
-                    ),
-                    run_ownership=request.run_ownership,
-                )
-                if result is None:
-                    raise PersistenceCodecError(
-                        "Final independent review result artifact is missing."
-                    )
-                review = ReviewHandoffEvidence(
-                    attempt_sequence=review_attempt.sequence,
-                    before_workspace_fingerprint=(
-                        review_attempt.before_workspace_fingerprint
-                    ),
-                    after_workspace_fingerprint=(
-                        review_attempt.after_workspace_fingerprint
-                    ),
-                    verdict=result.verdict,
-                )
-            except (
-                AttemptError,
-                OSError,
-                PersistenceCodecError,
-                ResultValidationError,
-                TypeError,
-                ValueError,
-            ) as error:
-                review_problem = "Final independent review evidence is invalid: " + str(
-                    error
-                )
-    return HandoffPolicyRequest(
-        repository_path=Path(run_record.target_repository_path),
-        expected_branch=run_record.starting_branch,
-        expected_head_sha=run_record.baseline_sha,
-        current_correction_round=run_record.current_correction_round,
-        max_correction_rounds=run_record.max_correction_rounds,
-        current_review_round=run_record.current_review_round,
-        workspace=workspace,
-        attempts=attempts,
-        verification=verification,
-        review=review,
-        attempt_problem=attempt_problem,
-        verification_problem=verification_problem,
-        review_problem=review_problem,
-    )
-
-
-def _agent_execution_evidence_problem(
-    run_dir: Path,
-    run_record: RunRecord,
-    attempts: tuple[AttemptRecord, ...],
-    *,
-    run_ownership: RunOwnership | None = None,
-) -> str | None:
-    """Require neutral, policy-bound evidence for every completed agent task."""
-
-    for attempt in attempts:
-        task_kind = _AGENT_TASK_BY_PHASE.get(attempt.phase)
-        if task_kind is None or attempt.status is not AttemptStatus.COMPLETED:
-            continue
-        try:
-            if attempt.execution_path != EXECUTION_EVIDENCE_FILE:
-                raise ValueError(
-                    "attempt does not reference neutral execution evidence"
-                )
-            layout = attempt_artifact_layout(
-                run_dir,
-                attempt,
-                run_ownership=run_ownership,
-            )
-            evidence = read_execution_evidence(layout)
-            expected = run_record.resolved_policy.task_policy(task_kind)
-            if evidence.provider_id != expected.provider_id:
-                raise ValueError("provider identity does not match resolved policy")
-            if evidence.task_kind is not task_kind:
-                raise ValueError("task kind does not match the attempt phase")
-            if evidence.repository_access is not expected.repository_access:
-                raise ValueError("repository access does not match resolved policy")
-            if evidence.required_capabilities != expected.required_capabilities:
-                raise ValueError("capabilities do not match resolved policy")
-            if (
-                evidence.status is not AgentExecutionStatus.SUCCESS
-                or evidence.invocation_start is not InvocationStart.STARTED
-                or not attempt.process_started
-            ):
-                raise ValueError("completed agent attempt is not a started success")
-            if evidence.typed_result_artifact is None:
-                raise ValueError("typed result artifact reference is missing")
-            layout.resolve(evidence.typed_result_artifact, require_exists=True)
-            if task_kind is AgentTaskKind.REVIEW:
-                stage_result = read_review_result(
-                    run_dir,
-                    attempt,
-                    run_ownership=run_ownership,
-                )
-            else:
-                stage_result = read_implementation_result(
-                    run_dir,
-                    attempt,
-                    run_ownership=run_ownership,
-                )
-            if stage_result is None or stage_result != evidence.typed_result:
-                raise ValueError(
-                    "typed stage result does not match neutral execution evidence"
-                )
-        except (AttemptError, OSError, RuntimeError, TypeError, ValueError) as error:
-            return (
-                f"Agent execution evidence is invalid for attempt "
-                f"{attempt.sequence}: {error}"
-            )
+def _acceptance_request_problem(request: HandoffAcceptanceRequest) -> str | None:
+    if request.run_record.state is not WorkflowState.REPORTING:
+        return "Final handoff can only be evaluated while the run is reporting."
+    if request.run_dir.name != request.run_record.run_id:
+        return "Final handoff run directory does not belong to the run record."
     return None
 
 
@@ -816,78 +545,16 @@ def _latest_attempt(
     )
 
 
-def _handoff_attempt_evidence(record: AttemptRecord) -> HandoffAttemptEvidence:
-    return HandoffAttemptEvidence(
-        sequence=record.sequence,
-        phase=record.phase,
-        status=record.status,
-        before_workspace_fingerprint=record.before_workspace_fingerprint,
-        after_workspace_fingerprint=record.after_workspace_fingerprint,
-    )
-
-
-def _acceptance_request_problem(request: HandoffAcceptanceRequest) -> str | None:
-    if request.run_record.state is not WorkflowState.REPORTING:
-        return "Final handoff can only be evaluated while the run is reporting."
-    if request.run_dir.name != request.run_record.run_id:
-        return "Final handoff run directory does not belong to the run record."
-    return None
-
-
-def _require_owned_handoff_run(request: HandoffAcceptanceRequest) -> None:
-    if request.run_ownership is None:
-        return
-    owned_path = request.run_ownership.validate()
-    if request.run_dir.absolute() != owned_path:
-        raise RunOwnershipError(
-            "Final handoff run path does not match its configured owner."
-        )
-
-
-def _load_current_reporting_attempt(
-    run_dir: Path,
-    *,
-    run_ownership: RunOwnership | None = None,
-) -> AttemptRecord:
-    attempts = load_attempt_records(run_dir, run_ownership=run_ownership)
-    reporting_attempt = next(
-        (item for item in reversed(attempts) if item.phase is AttemptPhase.REPORTING),
-        None,
-    )
-    if reporting_attempt is None:
-        raise AttemptError("Final handoff requires a reporting attempt.")
-    if reporting_attempt.status is not AttemptStatus.STARTED:
-        raise AttemptError("Final handoff requires a started reporting attempt.")
-    if reporting_attempt.sequence != max(item.sequence for item in attempts):
-        raise AttemptError("Final handoff reporting attempt is not current.")
-    return reporting_attempt
-
-
 def _validate_captured_patch(
     patch: FinalPatchReference,
     *,
     expected_destination: Path,
-    run_ownership: RunOwnership | None = None,
 ) -> None:
     if not isinstance(patch, FinalPatchReference):
         raise TypeError("Patch capture returned an invalid reference type.")
-    expected = expected_destination.resolve(strict=False)
-    if patch.path.resolve(strict=False) != expected:
+    expected = expected_destination.absolute()
+    if patch.path.absolute() != expected:
         raise ValueError("Patch capture returned an unexpected artifact path.")
-    if run_ownership is not None:
-        expected = run_ownership.validate_descendant(expected)
-    data = (
-        expected.read_bytes()
-        if run_ownership is None
-        else run_ownership.read_descendant(
-            expected,
-            lambda source: source.read_bytes(),
-        )
-    )
-    if len(data) != patch.size_bytes:
-        raise ValueError("Captured patch size does not match its reference.")
-    if hashlib.sha256(data).hexdigest() != patch.sha256:
-        raise ValueError("Captured patch digest does not match its reference.")
 
 
 def _require_trusted_outcome(seal: object) -> None:

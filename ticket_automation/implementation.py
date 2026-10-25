@@ -31,6 +31,8 @@ from .application.guarded_writable_operation import (
     format_writable_failure_audit,
     format_writable_guard_stop,
 )
+from .application.ports.evidence import GuardedEvidenceStore
+from .application.ports.workspace import WorkspaceInspector
 from .attempts import (
     AttemptMetadata,
     StageAttempt,
@@ -115,6 +117,8 @@ def run_implementation_stage(
     run_dir: Path | str,
     *,
     agent_executor: AgentExecutor,
+    workspace_inspector: WorkspaceInspector,
+    evidence_store: GuardedEvidenceStore,
     attempt_record: StageAttempt | None = None,
     clock: Callable[[], datetime] | None = None,
     run_ownership: RunOwnership | None = None,
@@ -127,6 +131,8 @@ def run_implementation_stage(
             config,
             run_path,
             agent_executor=agent_executor,
+            workspace_inspector=workspace_inspector,
+            evidence_store=evidence_store,
             attempt_record=attempt_record,
             clock=clock,
             run_ownership=run_ownership,
@@ -152,6 +158,8 @@ def run_implementation_stage(
         config,
         run_path,
         agent_executor=agent_executor,
+        workspace_inspector=workspace_inspector,
+        evidence_store=evidence_store,
         attempt_record=StageAttempt.from_record(owned_attempt),
         clock=clock,
         run_ownership=run_ownership,
@@ -174,6 +182,8 @@ def _run_implementation_stage(
     run_dir: Path | str,
     *,
     agent_executor: AgentExecutor,
+    workspace_inspector: WorkspaceInspector,
+    evidence_store: GuardedEvidenceStore,
     attempt_record: StageAttempt,
     clock: Callable[[], datetime] | None = None,
     run_ownership: RunOwnership | None = None,
@@ -234,9 +244,9 @@ def _run_implementation_stage(
     )
     writable_operation = GuardedWritableOperation(
         agent_executor,
+        workspace_inspector=workspace_inspector,
+        evidence_store=evidence_store,
         clock=clock,
-        run_ownership=run_ownership,
-        inspection_policy=run_record.resolved_policy.inspection,
     )
     evidence_problem = baseline_verification_evidence_problem(
         run_path,

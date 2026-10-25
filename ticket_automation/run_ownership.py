@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
+from .application.ports.ownership import EvidenceOwnershipLost
+
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _ReadResultT = TypeVar("_ReadResultT")
 
 
-class RunOwnershipError(RuntimeError):
+class RunOwnershipError(EvidenceOwnershipLost):
     """Raised when a run is no longer the owned child selected by the caller."""
 
 

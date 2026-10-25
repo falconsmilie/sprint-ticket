@@ -39,11 +39,18 @@ class FileSystemFinalPatchCapture:
                 )
         atomic_write_bytes(request.destination, patch)
         if request.run_ownership is not None:
-            request.run_ownership.validate_descendant(request.destination)
+            destination = request.run_ownership.validate_descendant(request.destination)
+            persisted = request.run_ownership.read_descendant(
+                destination, lambda source: source.read_bytes()
+            )
+        else:
+            persisted = request.destination.read_bytes()
+        if persisted != patch:
+            raise OSError("Final patch changed during authoritative persistence.")
         return FinalPatchReference(
             path=request.destination,
-            sha256=hashlib.sha256(patch).hexdigest(),
-            size_bytes=len(patch),
+            sha256=hashlib.sha256(persisted).hexdigest(),
+            size_bytes=len(persisted),
         )
 
 

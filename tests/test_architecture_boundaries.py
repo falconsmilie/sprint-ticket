@@ -216,6 +216,110 @@ def test_concrete_provider_import_in_application_fails():
     )
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ticket_automation.git import GitRepository\n",
+        "from ticket_automation.persistence import atomic_write_json\n",
+        "import subprocess\n",
+    ],
+)
+def test_review_f11_original_flat_runtime_bypasses_fail_independently(source: str):
+    assert "application_runtime_adapter_import" in _rules(
+        source, "ticket_automation.application.policy_probe"
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ticket_automation import git as source_control\n",
+        "from ticket_automation.git import GitRepository as Repository\n",
+        "def load():\n    from ticket_automation.persistence import atomic_write_json\n",
+        (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from ticket_automation.git import GitRepository\n"
+        ),
+        "from ticket_automation.unknown_wrapper import GitRepository\n",
+    ],
+)
+def test_runtime_boundary_import_forms_and_known_symbols_fail(source: str):
+    assert "application_runtime_adapter_import" in _rules(
+        source, "ticket_automation.application.policy_probe"
+    )
+
+
+def test_relative_runtime_adapter_import_fails():
+    assert "application_runtime_adapter_import" in _rules(
+        "from ..git import GitRepository\n",
+        "ticket_automation.application.policy_probe",
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from pathlib import Path as P\np = P('value')\np.read_text()\n",
+        "import pathlib as paths\np = paths.Path('value')\np.open()\n",
+        "import os as operating\noperating.stat('value')\n",
+        "from os import stat as inspect\ninspect('value')\n",
+        "open('value')\n",
+        "from builtins import open as read\nread('value')\n",
+        "from pathlib import Path\np = Path('value')\nread = p.read_text\nread()\n",
+    ],
+)
+def test_protected_application_filesystem_io_through_aliases_fails(source: str):
+    assert "application_filesystem_io" in _rules(
+        source, "ticket_automation.application.policy_probe"
+    )
+
+
+def test_path_value_without_io_is_allowed_in_protected_application_policy():
+    assert (
+        violations_for_source(
+            "from pathlib import Path\nvalue = Path('inert')\n",
+            "ticket_automation.application.policy_probe",
+        )
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "module = __import__('ticket_automation.git')\n",
+        "import importlib\nmodule = importlib.import_module('ticket_automation.git')\n",
+        "import importlib as loader\nmodule = loader.import_module('x')\n",
+        "from importlib import import_module as load\nmodule = load('x')\n",
+        "loader = __import__\nmodule = loader('x')\n",
+    ],
+)
+def test_dynamic_import_bypass_is_explicitly_rejected(source: str):
+    assert "dynamic_import_bypass" in _rules(
+        source, "ticket_automation.application.policy_probe"
+    )
+
+
+def test_verification_policy_rejects_concrete_process_adapter():
+    assert "verification_execution_adapter_import" in _rules(
+        "from ticket_automation.infrastructure.verification import "
+        "SubprocessVerificationRunner\n",
+        "ticket_automation.verification",
+    )
+
+
+def test_application_ports_remain_legal_dependencies():
+    assert (
+        violations_for_source(
+            "from ticket_automation.application.ports.verification import "
+            "VerificationProcessRunner\n",
+            "ticket_automation.application.policy_probe",
+        )
+        == ()
+    )
+
+
 def test_provider_lifecycle_implementation_import_fails():
     rules = _rules(
         "from ..application.lifecycle import run_stage\n",

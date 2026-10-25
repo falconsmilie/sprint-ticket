@@ -17,10 +17,13 @@ from tests.helpers import (
     create_trusted_prepared_run,
     fail_stat_for_path,
     make_agent_executor,
+    make_handoff_acceptance_service,
     make_run_dependencies,
     remove_directory_link,
+    resume_ticket_lifecycle,
     run_git,
     run_test_stage,
+    run_ticket_lifecycle,
 )
 from tests.lifecycle_characterization_fixtures import (
     ScriptedVerificationRunner,
@@ -32,7 +35,6 @@ from tests.lifecycle_characterization_fixtures import (
 from ticket_automation.application.agent_execution import AgentExecutor, AgentTaskKind
 from ticket_automation.application.handoff_acceptance import (
     HandoffAcceptanceRequest,
-    HandoffAcceptanceService,
     HandoffAccepted,
     HandoffRejected,
 )
@@ -62,9 +64,10 @@ from ticket_automation.review import run_review_stage
 from ticket_automation.run_ownership import RunOwnershipError
 from ticket_automation.runs import load_run_record, save_run_record
 from ticket_automation.verification import run_verification_stage
-from ticket_automation.workflow import resume_ticket_lifecycle, run_ticket_lifecycle
 
 pytestmark = pytest.mark.skipif(GIT is None, reason="git executable is required")
+
+HandoffAcceptanceService = make_handoff_acceptance_service
 
 
 @dataclass

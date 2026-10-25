@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .application.ports.workspace import WorkspaceChange
 from .audit import physical_tracked_diff
 from .git import GitCommandError, GitRepository
 from .inspection import (
@@ -33,14 +34,6 @@ _WINDOWS_STAT_MODES = os.name == "nt"
 _GIT_ENTRY_MODES = frozenset(
     {_REGULAR_FILE_MODE, _EXECUTABLE_FILE_MODE, _SYMBOLIC_LINK_MODE}
 )
-
-
-@dataclass(frozen=True)
-class WorkspaceChange:
-    name: str
-    expected: str
-    actual: str
-    message: str
 
 
 @dataclass(frozen=True)

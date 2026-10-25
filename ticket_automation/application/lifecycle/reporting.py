@@ -12,6 +12,8 @@ from ..handoff_acceptance import (
     HandoffAccepted,
 )
 from ..ports.handoff import FinalPatchCapture
+from ..ports.handoff_evidence import HandoffEvidenceStore
+from ..ports.workspace import WorkspaceInspector
 from .contracts import (
     ReportingEvidence,
     StageContext,
@@ -36,10 +38,16 @@ class HandoffStageResult:
 @dataclass(frozen=True)
 class ReportingStageHandler:
     patch_capture: FinalPatchCapture
+    workspace_inspector: WorkspaceInspector
+    evidence_store: HandoffEvidenceStore
 
     def handle(self, context: StageContext) -> StageDecision[HandoffStageResult]:
         attempt = context.require_attempt()
-        handoff = HandoffAcceptanceService(patch_capture=self.patch_capture).accept(
+        handoff = HandoffAcceptanceService(
+            patch_capture=self.patch_capture,
+            workspace_inspector=self.workspace_inspector,
+            evidence_store=self.evidence_store,
+        ).accept(
             HandoffAcceptanceRequest(
                 run_dir=context.run_dir,
                 run_record=context.run_record,
