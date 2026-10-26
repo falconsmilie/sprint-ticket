@@ -16,6 +16,7 @@ from ticket_automation.application.agent_execution import (
     RepositoryAccess,
     required_execution_capabilities,
 )
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.application.ports.preflight import PreflightResult
 from ticket_automation.composition.providers import RegisteredProviderExecutorFactory
 from ticket_automation.config import (
@@ -27,7 +28,6 @@ from ticket_automation.config import (
     VerificationCommand,
     VerificationSettings,
 )
-from ticket_automation.inspection import InspectionPolicy
 from ticket_automation.resolved_config import (
     ResolvedRunPolicy,
     ResolvedRunPolicyError,
@@ -206,6 +206,34 @@ def test_inspection_policy_round_trips_and_ignores_later_local_policy(tmp_path):
 
     assert later_local.inspection != restored.inspection
     assert restored.inspection == InspectionPolicy(47, 13)
+
+
+@pytest.mark.parametrize(
+    ("inspection", "message"),
+    [
+        (
+            {"timeout_seconds": 0, "command_timeout_seconds": 1},
+            "positive integer: timeout_seconds",
+        ),
+        (
+            {"timeout_seconds": 10, "command_timeout_seconds": True},
+            "positive integer: command_timeout_seconds",
+        ),
+        (
+            {"timeout_seconds": 10, "command_timeout_seconds": 11},
+            "command_timeout_seconds must not exceed inspection.timeout_seconds",
+        ),
+    ],
+)
+def test_resolved_inspection_policy_rejects_invalid_limits(
+    tmp_path, inspection, message
+):
+    resolved, _ = _shared_policy(tmp_path)
+    data = resolved.to_dict()
+    data["inspection"] = inspection
+
+    with pytest.raises(ResolvedRunPolicyError, match=message):
+        ResolvedRunPolicy.from_dict(data)
 
 
 def test_exact_float_boundary_deadline_serializes_and_reconstructs(tmp_path):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .application.ports.inspection import InspectionPolicy
 from .application.ports.workspace import (
     LocalEnvironment,
     WorkspaceEnvironmentSnapshot,
@@ -11,7 +12,6 @@ from .application.ports.workspace import (
 )
 from .inspection import (
     InspectionBudget,
-    InspectionPolicy,
     run_inspection_worker,
 )
 from .persistence import atomic_write_json

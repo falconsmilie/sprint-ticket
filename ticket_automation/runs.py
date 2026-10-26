@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .application.agent_execution import AgentTaskKind
+from .application.ports.inspection import InspectionPolicy
 from .application.ports.preflight import PreflightResult, ProviderPreflight
 from .config import AppConfig
 from .git import GitCommandError, GitRepository
@@ -19,7 +20,6 @@ from .git_safety import WorkspaceSnapshot, workspace_safety_changes
 from .inspection import (
     InspectionBudget,
     InspectionFailure,
-    InspectionPolicy,
     run_inspection_worker,
 )
 from .models import (

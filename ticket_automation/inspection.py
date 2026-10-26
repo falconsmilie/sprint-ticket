@@ -12,31 +12,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .application.ports.inspection import InspectionIncomplete
+from .application.ports import inspection as inspection_contracts
 from .process_output import BinaryProcessResult
 from .process_supervision import ProcessCleanupEvidence, run_owned_process
 
-DEFAULT_INSPECTION_TIMEOUT_SECONDS = 120
-DEFAULT_INSPECTION_COMMAND_TIMEOUT_SECONDS = 30
 INSPECTION_CLEANUP_SECONDS = 10.0
 INSPECTION_DIAGNOSTIC_BYTES = 8192
-
-
-@dataclass(frozen=True)
-class InspectionPolicy:
-    timeout_seconds: int = DEFAULT_INSPECTION_TIMEOUT_SECONDS
-    command_timeout_seconds: int = DEFAULT_INSPECTION_COMMAND_TIMEOUT_SECONDS
-
-    def __post_init__(self) -> None:
-        for name in ("timeout_seconds", "command_timeout_seconds"):
-            value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise ValueError(f"inspection.{name} must be a positive integer.")
-        if self.command_timeout_seconds > self.timeout_seconds:
-            raise ValueError(
-                "inspection.command_timeout_seconds must not exceed "
-                "inspection.timeout_seconds."
-            )
 
 
 @dataclass
@@ -44,7 +25,9 @@ class InspectionBudget:
     """One absolute monotonic work deadline for a coherent inspection."""
 
     operation: str
-    policy: InspectionPolicy = field(default_factory=InspectionPolicy)
+    policy: inspection_contracts.InspectionPolicy = field(
+        default_factory=inspection_contracts.InspectionPolicy
+    )
     monotonic: Callable[[], float] = time.monotonic
     started: float = field(init=False)
     deadline: float = field(init=False)
@@ -77,7 +60,7 @@ class InspectionBudget:
 
 
 @dataclass(frozen=True)
-class InspectionFailure(InspectionIncomplete):
+class InspectionFailure(inspection_contracts.InspectionIncomplete):
     operation: str
     step: str
     limit_seconds: float
@@ -405,12 +388,9 @@ def _diagnostic(value: bytes) -> str:
 
 
 __all__ = [
-    "DEFAULT_INSPECTION_COMMAND_TIMEOUT_SECONDS",
-    "DEFAULT_INSPECTION_TIMEOUT_SECONDS",
     "INSPECTION_CLEANUP_SECONDS",
     "InspectionBudget",
     "InspectionFailure",
-    "InspectionPolicy",
     "run_inspection_command",
     "run_inspection_worker",
 ]

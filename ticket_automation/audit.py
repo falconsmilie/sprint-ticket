@@ -9,13 +9,9 @@ from dataclasses import dataclass, field
 from os import devnull
 from pathlib import Path
 
+from .application.ports.inspection import InspectionPolicy
 from .git import GitCommandError, GitRepository
-from .inspection import (
-    InspectionBudget,
-    InspectionPolicy,
-    run_inspection_command,
-    run_inspection_worker,
-)
+from .inspection import InspectionBudget, run_inspection_command, run_inspection_worker
 from .process_output import (
     BinaryProcessResult,
     decode_human_output,

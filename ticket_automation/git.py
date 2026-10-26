@@ -6,12 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .inspection import (
-    InspectionBudget,
-    InspectionPolicy,
-    run_inspection_command,
-    run_inspection_worker,
-)
+from .application.ports.inspection import InspectionPolicy
+from .inspection import InspectionBudget, run_inspection_command, run_inspection_worker
 from .process_output import (
     decode_human_output,
 )

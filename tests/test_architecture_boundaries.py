@@ -7,6 +7,7 @@ import pytest
 from tests.architecture_fitness import (
     ARCHITECTURE_DEBT,
     FLAT_APPLICATION_MODULES,
+    FLAT_CONCRETE_RUNTIME_MODULES,
     FLAT_DOMAIN_MODULES,
     module_name_for_path,
     scan_package,
@@ -230,6 +231,35 @@ def test_review_f11_original_flat_runtime_bypasses_fail_independently(source: st
     )
 
 
+def test_inspection_runtime_module_is_classified_as_concrete():
+    assert "ticket_automation.inspection" in FLAT_CONCRETE_RUNTIME_MODULES
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ticket_automation.inspection import InspectionBudget\n",
+        "from ...inspection import InspectionBudget\n",
+        "import ticket_automation.inspection as runtime_inspection\n",
+        "from ticket_automation import inspection as runtime_inspection\n",
+        (
+            "def load():\n"
+            "    from ticket_automation.inspection import InspectionFailure\n"
+        ),
+        (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from ticket_automation.inspection import InspectionBudget\n"
+        ),
+        "from ticket_automation.unknown_wrapper import InspectionBudget\n",
+    ],
+)
+def test_workspace_port_rejects_concrete_inspection_import_forms(source: str):
+    assert "application_runtime_adapter_import" in _rules(
+        source, "ticket_automation.application.ports.workspace"
+    )
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -293,6 +323,11 @@ def test_path_value_without_io_is_allowed_in_protected_application_policy():
         "import importlib as loader\nmodule = loader.import_module('x')\n",
         "from importlib import import_module as load\nmodule = load('x')\n",
         "loader = __import__\nmodule = loader('x')\n",
+        "module = __import__('ticket_automation.inspection')\n",
+        (
+            "import importlib\n"
+            "module = importlib.import_module('ticket_automation.inspection')\n"
+        ),
     ],
 )
 def test_dynamic_import_bypass_is_explicitly_rejected(source: str):
@@ -315,6 +350,27 @@ def test_application_ports_remain_legal_dependencies():
             "from ticket_automation.application.ports.verification import "
             "VerificationProcessRunner\n",
             "ticket_automation.application.policy_probe",
+        )
+        == ()
+    )
+
+
+def test_inspection_policy_is_a_legal_workspace_port_dependency():
+    assert (
+        violations_for_source(
+            "from .inspection import InspectionPolicy\npolicy = InspectionPolicy()\n",
+            "ticket_automation.application.ports.workspace",
+        )
+        == ()
+    )
+
+
+def test_infrastructure_can_use_policy_port_and_concrete_inspection_runtime():
+    assert (
+        violations_for_source(
+            "from ..application.ports.inspection import InspectionPolicy\n"
+            "from ..inspection import InspectionBudget\n",
+            "ticket_automation.infrastructure.workspace",
         )
         == ()
     )

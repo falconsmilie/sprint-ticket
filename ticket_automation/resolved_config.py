@@ -20,6 +20,7 @@ from .application.agent_execution import (
     RepositoryAccess,
     required_execution_capabilities,
 )
+from .application.ports.inspection import InspectionPolicy
 from .config import (
     DEFAULT_AGENT_TIMEOUT_SECONDS,
     AgentSettings,
@@ -30,7 +31,7 @@ from .config import (
     VerificationOutputSettings,
     VerificationSettings,
 )
-from .inspection import InspectionBudget, InspectionPolicy, run_inspection_worker
+from .inspection import InspectionBudget, run_inspection_worker
 from .process_supervision import run_owned_process
 
 RESOLVED_RUN_POLICY_SCHEMA_VERSION = 5

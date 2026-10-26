@@ -8,8 +8,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from ...inspection import InspectionPolicy
 from ...models import AttemptPhase
+from .inspection import InspectionPolicy
 
 WORKSPACE_GUARD_FORMAT = "ticket_automation.workspace_environment_guard"
 WORKSPACE_GUARD_SCHEMA_VERSION = 1

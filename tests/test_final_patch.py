@@ -12,16 +12,13 @@ import pytest
 from tests.helpers import GIT, create_git_repo, run_git
 from ticket_automation import audit as audit_module
 from ticket_automation.application.ports.handoff import FinalPatchCaptureRequest
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.audit import changed_files_including_untracked
 from ticket_automation.git import GitCommandError, GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
 from ticket_automation.infrastructure import final_patch as final_patch_module
 from ticket_automation.infrastructure.final_patch import FileSystemFinalPatchCapture
-from ticket_automation.inspection import (
-    InspectionBudget,
-    InspectionFailure,
-    InspectionPolicy,
-)
+from ticket_automation.inspection import InspectionBudget, InspectionFailure
 from ticket_automation.process_output import BinaryProcessResult
 
 

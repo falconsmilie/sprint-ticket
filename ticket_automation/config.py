@@ -15,7 +15,7 @@ from .application.agent_execution import (
     ProviderId,
     RepositoryAccess,
 )
-from .inspection import InspectionPolicy
+from .application.ports.inspection import InspectionPolicy
 
 DEFAULT_MAX_CORRECTION_ROUNDS = 1
 DEFAULT_AGENT_TIMEOUT_SECONDS = 60 * 60

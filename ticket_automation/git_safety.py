@@ -10,15 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .application.ports.inspection import InspectionPolicy
 from .application.ports.workspace import WorkspaceChange
 from .audit import physical_tracked_diff
 from .git import GitCommandError, GitRepository
-from .inspection import (
-    InspectionBudget,
-    InspectionFailure,
-    InspectionPolicy,
-    run_inspection_worker,
-)
+from .inspection import InspectionBudget, InspectionFailure, run_inspection_worker
 from .workspace_guard import capture_workspace_environment_snapshot
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")

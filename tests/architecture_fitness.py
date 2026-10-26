@@ -52,6 +52,7 @@ FLAT_CONCRETE_RUNTIME_MODULES = frozenset(
         *FLAT_GIT_MODULES,
         f"{PACKAGE}.attempts",
         f"{PACKAGE}.execution_evidence",
+        f"{PACKAGE}.inspection",
         f"{PACKAGE}.persistence",
         f"{PACKAGE}.process_supervision",
         f"{PACKAGE}.run_ownership",
@@ -86,6 +87,8 @@ LEGACY_APPLICATION_RUNTIME_MODULES = frozenset(
 CONCRETE_RUNTIME_SYMBOLS = frozenset(
     {
         "GitRepository",
+        "InspectionBudget",
+        "InspectionFailure",
         "WorkspaceSnapshot",
         "atomic_write_bytes",
         "atomic_write_json",
@@ -95,6 +98,8 @@ CONCRETE_RUNTIME_SYMBOLS = frozenset(
         "read_json",
         "read_json_object",
         "run_owned_process",
+        "run_inspection_command",
+        "run_inspection_worker",
         "SubprocessVerificationRunner",
     }
 )

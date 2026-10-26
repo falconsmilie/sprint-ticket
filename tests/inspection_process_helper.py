@@ -7,10 +7,10 @@ import sys
 import time
 from pathlib import Path
 
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.inspection import (
     InspectionBudget,
     InspectionFailure,
-    InspectionPolicy,
     run_inspection_command,
     run_inspection_worker,
 )

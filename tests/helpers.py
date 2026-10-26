@@ -503,7 +503,7 @@ def make_guarded_writable_operation(executor, **kwargs):
     from ticket_automation.application.guarded_writable_operation import (
         GuardedWritableOperation,
     )
-    from ticket_automation.inspection import InspectionPolicy
+    from ticket_automation.application.ports.inspection import InspectionPolicy
 
     workspace_inspector = kwargs.pop("workspace_inspector", None)
     evidence_store = kwargs.pop("evidence_store", None)

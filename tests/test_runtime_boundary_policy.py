@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from pathlib import Path
+
+import pytest
 
 from ticket_automation.application.guarded_writable_operation import (
     WritableBaseline,
@@ -16,10 +18,13 @@ from ticket_automation.application.ports.handoff_evidence import (
     ReviewHandoffEvidence,
     VerificationHandoffEvidence,
 )
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.application.ports.verification import (
     VerificationProcessCommand,
     VerificationProcessResult,
 )
+from ticket_automation.application.ports.workspace import WorkspaceInspectorFactory
+from ticket_automation.composition.root import production_workspace_inspector_factory
 from ticket_automation.domain.task_results import ReviewVerdict
 from ticket_automation.models import AttemptPhase, AttemptStatus
 
@@ -42,6 +47,53 @@ class FakeWorkspaceSnapshot:
 
     def matches_fingerprint(self, expected: str) -> bool:
         return self.fingerprint == expected
+
+
+def test_workspace_policy_port_supports_a_small_process_free_factory() -> None:
+    @dataclass(frozen=True)
+    class FakeInspectionSession:
+        operation: str
+        policy: InspectionPolicy
+
+    class FakeInspector:
+        def __init__(self, policy: InspectionPolicy) -> None:
+            self.policy = policy
+
+        def start_session(self, operation: str) -> FakeInspectionSession:
+            return FakeInspectionSession(operation, self.policy)
+
+    class FakeFactory:
+        def __init__(self) -> None:
+            self.received: list[InspectionPolicy] = []
+
+        def create(self, policy: InspectionPolicy) -> FakeInspector:
+            self.received.append(policy)
+            return FakeInspector(policy)
+
+    policy = InspectionPolicy(timeout_seconds=47, command_timeout_seconds=13)
+    fake = FakeFactory()
+    factory: WorkspaceInspectorFactory = fake
+    session = factory.create(policy).start_session("fake workspace inspection")
+
+    assert fake.received == [policy]
+    assert session.operation == "fake workspace inspection"
+    assert session.policy is policy
+    with pytest.raises(FrozenInstanceError):
+        policy.timeout_seconds = 99  # type: ignore[misc]
+
+
+def test_production_workspace_adapter_receives_the_same_effective_policy() -> None:
+    policy = InspectionPolicy(timeout_seconds=47, command_timeout_seconds=13)
+
+    session = (
+        production_workspace_inspector_factory()
+        .create(policy)
+        .start_session("production adapter policy")
+    )
+
+    assert session.policy is policy
+    assert 0 < session.remaining_seconds <= 47
+    assert session.command_allowance("bounded command") <= 13
 
 
 def test_writable_start_policy_uses_only_typed_workspace_facts() -> None:

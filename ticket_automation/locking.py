@@ -12,10 +12,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
 
+from .application.ports.inspection import InspectionPolicy
 from .inspection import (
     InspectionBudget,
     InspectionFailure,
-    InspectionPolicy,
     run_inspection_command,
     run_inspection_worker,
 )

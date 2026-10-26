@@ -45,6 +45,7 @@ from ticket_automation.application.guarded_writable_operation import (
     WritableSucceeded,
 )
 from ticket_automation.application.lifecycle.resume import resume_preflight_problem
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.attempts import (
     ATTEMPT_RECORD_SCHEMA_VERSION,
     AttemptError,
@@ -68,7 +69,6 @@ from ticket_automation.domain.task_results import (
 )
 from ticket_automation.git import GitRepository
 from ticket_automation.git_safety import WorkspaceSnapshot
-from ticket_automation.inspection import InspectionPolicy
 from ticket_automation.models import (
     AttemptPhase,
     AttemptStatus,

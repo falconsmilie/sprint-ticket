@@ -52,7 +52,7 @@ small application-owned contracts. Production composition in
 
 | Responsibility | Application contract | Production adapter and concrete work |
 | --- | --- | --- |
-| Workspace inspection | `application.ports.workspace.WorkspaceInspector` and `WorkspaceInspectorFactory` | `infrastructure.workspace.GitWorkspaceInspector`; physical workspace identity, Git state, bounded snapshot and environment capture, hashes, and changed-file inspection |
+| Workspace inspection | `application.ports.inspection.InspectionPolicy` and `InspectionIncomplete`; `application.ports.workspace.WorkspaceInspector` and `WorkspaceInspectorFactory` | `infrastructure.workspace.GitWorkspaceInspector`; physical workspace identity, Git state, bounded snapshot and environment capture, hashes, and changed-file inspection through the concrete `ticket_automation.inspection` runtime |
 | Writable evidence | `application.ports.evidence.GuardedEvidenceStore` | `infrastructure.evidence.FileSystemGuardedEvidenceStore`; bound attempt reads, owner-token and current-record revalidation, execution/guard evidence writes, and atomic attempt transitions |
 | Handoff evidence | `application.ports.handoff_evidence.HandoffEvidenceStore` | `infrastructure.handoff_evidence.FileSystemHandoffEvidenceStore`; reporting-attempt binding, strict persisted evidence loading, schema validation, and ownership revalidation |
 | Verification execution | `application.ports.verification.VerificationProcessRunner` | `infrastructure.verification.SubprocessVerificationRunner`; launch, bounded capture, timeout, containment, termination, and descendant reaping through the existing process supervisor |
@@ -65,9 +65,14 @@ workspace inspector from the run's resolved inspection policy, so resume uses
 the policy frozen into the run rather than current local configuration.
 Handoff uses one application-typed inspection session across its initial
 snapshot, patch capture, and final snapshot. The concrete session retains the
-existing cumulative deadline. `application.ports.inspection.InspectionIncomplete`
-is the inward failure category used to preserve repository-uncertain timeout
-handling without exposing the concrete inspection implementation.
+existing cumulative deadline. `application.ports.inspection.InspectionPolicy`
+owns the immutable limits, defaults, and validation used by configuration,
+resolved-policy persistence, workspace ports, and concrete adapters.
+`application.ports.inspection.InspectionIncomplete` is the inward failure
+category used to preserve repository-uncertain timeout handling. The flat
+`ticket_automation.inspection` module points inward to those values and owns the
+mutable monotonic budget, worker supervision, command execution, diagnostics,
+and cleanup evidence. Application ports do not import that concrete runtime.
 
 The port values contain facts and decisions, not open repositories, file
 handles, persistence callbacks, or mutable adapter objects. `pathlib.Path` is
@@ -139,11 +144,14 @@ owned by the appropriate layer.
 Runtime-boundary checks use resolved module identities, including flat modules.
 The guarded-operation and handoff modules, new application ports, and new
 application modules reject concrete Git/workspace, persistence, process,
-provider, presentation, and composition dependencies. Verification policy also
-rejects the concrete subprocess adapter. Probes cover absolute and relative
-imports, aliases, function-local imports, `TYPE_CHECKING` imports, known concrete
-symbols imported through wrappers, and supported filesystem calls through local
-aliases. `Path` values and the pure `timestamp_now` helper are positive cases.
+inspection, provider, presentation, and composition dependencies. The concrete
+inspection classification includes `ticket_automation.inspection`; the pure
+`application.ports.inspection.InspectionPolicy` remains a permitted inward
+dependency. Verification policy also rejects the concrete subprocess adapter.
+Probes cover absolute and relative imports, aliases, function-local imports,
+`TYPE_CHECKING` imports, known concrete symbols imported through wrappers, and
+supported filesystem calls through local aliases. `Path` values and the pure
+`timestamp_now` helper are positive cases.
 Literal `__import__` and `importlib.import_module` calls are rejected in the
 protected scope; dynamic imports are prohibited as a boundary bypass and are not
 claimed to be generally statically resolved.

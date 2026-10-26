@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..application.ports.inspection import InspectionPolicy
 from ..application.ports.workspace import (
     ChangedFilesInspection,
     WorkspaceEnvironmentSnapshot,
@@ -14,7 +15,7 @@ from ..application.ports.workspace import (
 from ..audit import changed_files_including_untracked
 from ..git import GitRepository
 from ..git_safety import WorkspaceSnapshot
-from ..inspection import InspectionBudget, InspectionFailure, InspectionPolicy
+from ..inspection import InspectionBudget, InspectionFailure
 from ..workspace_guard import capture_workspace_environment_snapshot
 
 

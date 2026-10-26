@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 
 import ticket_automation.inspection as inspection_module
+from ticket_automation.application.ports.inspection import InspectionPolicy
 from ticket_automation.inspection import (
     InspectionBudget,
     InspectionFailure,
-    InspectionPolicy,
     run_inspection_command,
 )
 from ticket_automation.process_supervision import (
@@ -22,6 +22,10 @@ from ticket_automation.process_supervision import (
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _PROCESS_HELPER = Path(__file__).with_name("inspection_process_helper.py")
+
+
+def test_concrete_inspection_module_does_not_reexport_application_policy() -> None:
+    assert not hasattr(inspection_module, "InspectionPolicy")
 
 
 class ManualClock:
