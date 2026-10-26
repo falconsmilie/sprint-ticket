@@ -13,6 +13,7 @@ from ..application.agent_execution import (
 )
 from ..application.ports.handoff import FinalPatchReference
 from ..application.ports.handoff_evidence import (
+    DiagnosticHandoffAttempt,
     HandoffAttemptEvidence,
     HandoffEvidenceRead,
     HandoffEvidenceRequest,
@@ -42,6 +43,9 @@ _AGENT_TASK_BY_PHASE = {
     AttemptPhase.REVIEWING: AgentTaskKind.REVIEW,
     AttemptPhase.CORRECTING: AgentTaskKind.CORRECTION,
 }
+_PREPARATION_DIAGNOSTIC_REASON = (
+    "Preparation attempt history is diagnostic and does not authorize final handoff."
+)
 
 
 class FileSystemHandoffEvidenceStore:
@@ -101,11 +105,15 @@ class FileSystemHandoffEvidenceStore:
             attempt_records = load_attempt_records(
                 request.run_dir, run_ownership=request.run_ownership
             )
-            attempts = tuple(_attempt_evidence(item) for item in attempt_records)
-            attempt_problem = _agent_evidence_problem(request, attempt_records)
+            attempts, diagnostic_attempts, attempt_problem = _select_attempt_evidence(
+                attempt_records
+            )
+            if attempt_problem is None:
+                attempt_problem = _agent_evidence_problem(request, attempt_records)
         except (AttemptError, OSError, TypeError, ValueError) as error:
             attempt_records = ()
             attempts = ()
+            diagnostic_attempts = ()
             attempt_problem = (
                 f"Attempt evidence is invalid before human handoff: {error}"
             )
@@ -188,6 +196,7 @@ class FileSystemHandoffEvidenceStore:
             attempt_problem=attempt_problem,
             verification_problem=verification_problem,
             review_problem=review_problem,
+            diagnostic_attempts=diagnostic_attempts,
         )
 
     def validate_final_patch(
@@ -286,6 +295,44 @@ def _attempt_evidence(record: AttemptRecord) -> HandoffAttemptEvidence:
         record.before_workspace_fingerprint,
         record.after_workspace_fingerprint,
     )
+
+
+def _select_attempt_evidence(
+    records: tuple[AttemptRecord, ...],
+) -> tuple[
+    tuple[HandoffAttemptEvidence, ...],
+    tuple[DiagnosticHandoffAttempt, ...],
+    str | None,
+]:
+    authoritative: list[HandoffAttemptEvidence] = []
+    diagnostics: list[DiagnosticHandoffAttempt] = []
+    problem: str | None = None
+    for record in records:
+        if record.phase is AttemptPhase.PREPARING:
+            diagnostics.append(
+                DiagnosticHandoffAttempt(
+                    sequence=record.sequence,
+                    phase=record.phase,
+                    status=record.status,
+                    reason=_PREPARATION_DIAGNOSTIC_REASON,
+                )
+            )
+            if authoritative:
+                problem = (
+                    "Preparation attempt evidence appears after handoff-relevant "
+                    "history."
+                )
+            elif record.status in {
+                AttemptStatus.FAILED,
+                AttemptStatus.HUMAN_REQUIRED,
+            }:
+                problem = (
+                    "Preparation attempt evidence contains a terminal outcome "
+                    "before human handoff."
+                )
+            continue
+        authoritative.append(_attempt_evidence(record))
+    return tuple(authoritative), tuple(diagnostics), problem
 
 
 def _latest(

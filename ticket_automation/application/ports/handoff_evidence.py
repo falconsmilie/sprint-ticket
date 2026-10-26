@@ -14,6 +14,8 @@ from ...run_ownership import RunOwnership
 from ...runs import RunRecord
 from .handoff import FinalPatchReference
 
+# Git object IDs belong to RunRecord/WorkspaceSnapshot HEAD fields. Handoff
+# workspace fingerprints are canonical snapshot digests and always use SHA-256.
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -70,6 +72,8 @@ class ReviewHandoffEvidence:
 
 @dataclass(frozen=True)
 class HandoffAttemptEvidence:
+    """Attempt facts that may participate in final-handoff authority."""
+
     sequence: int
     phase: AttemptPhase
     status: AttemptStatus
@@ -91,13 +95,44 @@ class HandoffAttemptEvidence:
 
 
 @dataclass(frozen=True)
+class DiagnosticHandoffAttempt:
+    """Structurally valid attempt history excluded from handoff authority."""
+
+    sequence: int
+    phase: AttemptPhase
+    status: AttemptStatus
+    reason: str
+
+    def __post_init__(self) -> None:
+        _sequence(self.sequence)
+        if not isinstance(self.phase, AttemptPhase):
+            raise TypeError("phase must be an AttemptPhase")
+        if not isinstance(self.status, AttemptStatus):
+            raise TypeError("status must be an AttemptStatus")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("diagnostic reason must be a non-empty string")
+
+
+@dataclass(frozen=True)
 class HandoffEvidenceRead:
+    """Separate authoritative attempts from observable diagnostic history."""
+
     attempts: tuple[HandoffAttemptEvidence, ...]
     verification: VerificationHandoffEvidence | None
     review: ReviewHandoffEvidence | None
     attempt_problem: str | None = None
     verification_problem: str | None = None
     review_problem: str | None = None
+    diagnostic_attempts: tuple[DiagnosticHandoffAttempt, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.diagnostic_attempts, tuple) or any(
+            not isinstance(item, DiagnosticHandoffAttempt)
+            for item in self.diagnostic_attempts
+        ):
+            raise TypeError(
+                "diagnostic_attempts must be an immutable tuple of diagnostics"
+            )
 
 
 class HandoffEvidenceStore(Protocol):
@@ -131,6 +166,7 @@ def _fingerprint(value: str) -> None:
 
 
 __all__ = [
+    "DiagnosticHandoffAttempt",
     "HandoffAttemptEvidence",
     "HandoffEvidenceRead",
     "HandoffEvidenceRequest",

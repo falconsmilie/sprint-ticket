@@ -593,7 +593,13 @@ def test_resume_restarts_preparation_in_a_new_attempt(tmp_path):
         if item.phase == WorkflowState.PREPARING.value
     ]
     assert result.run_record.state == WorkflowState.READY_FOR_HUMAN
+    assert [item.sequence for item in preparation_attempts] == [1, 2]
     assert [item.status for item in preparation_attempts] == ["STARTED", "COMPLETED"]
+    assert (
+        preparation_attempts[0].before_workspace_fingerprint
+        == snapshot.run_record.baseline_sha
+    )
+    assert len(preparation_attempts[1].before_workspace_fingerprint or "") == 64
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required")
