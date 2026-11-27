@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..application.ports.inspection import InspectionIncomplete
 from ..domain.task_results import FindingDisposition
 from ..git import GitCommandError
-from ..models import WorkflowState
-from ..runs import RunError, RunRecord
-from .reporting import ReportViewModel, collect_report_context
+from ..models import StopCategory, WorkflowState
+from ..runs import RunError
+from .reporting import ReportStageResult, ReportViewModel, collect_report_context
 
 if TYPE_CHECKING:
     from ..workflow import LifecycleResult
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 def format_lifecycle_result(result: LifecycleResult) -> str:
     record = result.run_record
-    context = _safe_report_context(result.run_dir, record)
+    context = _safe_report_context(result)
     title = f"{record.ticket_id} - {_terminal_label(record.state)}"
     lines = [
         "----------------------------------------",
@@ -80,19 +81,38 @@ def _terminal_label(state: WorkflowState) -> str:
     return state.value
 
 
-def _safe_report_context(run_dir, record: RunRecord) -> ReportViewModel | None:
+def _safe_report_context(result: LifecycleResult) -> ReportViewModel | None:
+    record = result.run_record
+    if (
+        record.stop_reason
+        and record.stop_reason.category is StopCategory.REPOSITORY_UNCERTAIN
+    ):
+        return None
+    if (
+        isinstance(result.report_result, ReportStageResult)
+        and result.report_result.context is not None
+    ):
+        return result.report_result.context
     try:
-        return collect_report_context(run_dir, record)
-    except (GitCommandError, KeyError, OSError, RunError, TypeError, ValueError):
+        return collect_report_context(result.run_dir, record)
+    except (
+        InspectionIncomplete,
+        GitCommandError,
+        KeyError,
+        OSError,
+        RunError,
+        TypeError,
+        ValueError,
+    ):
         return None
 
 
-def _changed_file_count(context, result: LifecycleResult) -> int:
+def _changed_file_count(context, result: LifecycleResult) -> int | str:
     if context is not None:
         return len(context.controller.changed_files)
     if result.implementation_result is not None:
         return len(result.implementation_result.changed_files)
-    return 0
+    return "not available"
 
 
 def _diff_line_summary(context, result: LifecycleResult) -> str:
@@ -115,14 +135,15 @@ def _verification_lines(context, result: LifecycleResult) -> list[str]:
         ]
     if context is not None and context.controller.verification_rounds:
         return [f"  {context.controller.verification_rounds[-1].status}"]
-    return ["  NOT RUN"]
+    return ["  NOT AVAILABLE" if context is None else "  NOT RUN"]
 
 
 def _baseline_verification_lines(context) -> list[str]:
-    if context is not None:
-        baseline = context.controller.baseline_verification
-        if baseline is not None:
-            return [f"  {baseline.status}"]
+    if context is None:
+        return ["  NOT AVAILABLE"]
+    baseline = context.controller.baseline_verification
+    if baseline is not None:
+        return [f"  {baseline.status}"]
     return ["  NOT RUN"]
 
 
@@ -132,14 +153,14 @@ def _review_summary(context, result: LifecycleResult) -> str:
         if final_review is not None:
             return final_review.verdict.value
     if not result.review_results:
-        return "NOT RUN"
+        return "NOT AVAILABLE" if context is None else "NOT RUN"
     review_result = result.review_results[-1].review_result
     return "NOT AVAILABLE" if review_result is None else review_result.verdict.value
 
 
-def _advisory_count(context) -> int:
+def _advisory_count(context) -> int | str:
     if context is None:
-        return 0
+        return "not available"
     return sum(
         finding.disposition is FindingDisposition.ADVISORY
         for review in context.controller.review_results
@@ -171,7 +192,7 @@ def _git_safety_lines(result: LifecycleResult, context) -> list[str]:
             f"  branch {'unchanged' if safety.branch_ok else 'changed'}",
             f"  staging {'empty' if safety.staging_ok else 'not empty'}",
         ]
-    return ["  HEAD unchanged", "  branch unchanged", "  staging empty"]
+    return ["  Repository state unknown (inspection unavailable)"]
 
 
 __all__ = ["format_lifecycle_result"]

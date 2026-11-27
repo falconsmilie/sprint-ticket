@@ -8,7 +8,7 @@ asking this renderer to describe the result.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..application.agent_execution import CORRECTION_TICKET_FILE
@@ -155,6 +155,7 @@ class ReportStageResult:
     deletions: int
     git_safety: GitSafetyStatus
     controller_message: str
+    context: ReportViewModel | None = field(default=None, compare=False, repr=False)
 
     @property
     def successful(self) -> bool:
@@ -303,6 +304,7 @@ def run_report_stage(
         deletions=controller.deletions,
         git_safety=controller.git_safety,
         controller_message="Report rendered from persisted run evidence.",
+        context=context,
     )
 
 

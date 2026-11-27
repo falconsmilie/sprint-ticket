@@ -21,6 +21,7 @@ _REGULAR_MODE = "100644"
 _EXECUTABLE_MODE = "100755"
 _SYMLINK_MODE = "120000"
 _GITLINK_MODE = "160000"
+_TRACKED_BATCH_SIZE = 64
 _OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _TRANSFORM_ATTRIBUTES = (
     "text",
@@ -502,50 +503,30 @@ def _physical_tracked_entries(
             "gitlinks are unsupported by final.patch."
         )
 
-    for path, entry in tracked.items():
-        baseline_entry = baseline.get(path)
-        if entry.mode == _GITLINK_MODE:
-            assert baseline_entry is not None
-            if baseline_entry != entry or _gitlink_has_changes(
-                repo_path, path, budget=budget
-            ):
-                raise GitCommandError(
-                    f"Cannot capture changed gitlink/submodule entry {path!r}; "
-                    "gitlinks are unsupported by final.patch."
-                )
-            desired[path] = entry
-            continue
-        if entry.mode not in {_REGULAR_MODE, _EXECUTABLE_MODE, _SYMLINK_MODE}:
+    for path, entry in current_gitlinks.items():
+        if baseline_gitlinks[path] != entry or _gitlink_has_changes(
+            repo_path, path, budget=budget
+        ):
             raise GitCommandError(
-                f"Cannot capture tracked entry {path!r} with unsupported Git mode "
-                f"{entry.mode}."
+                f"Cannot capture changed gitlink/submodule entry {path!r}; "
+                "gitlinks are unsupported by final.patch."
             )
-        kind, detail, captured = run_inspection_worker(
-            _capture_tracked_entry_local,
-            (
-                repo_path,
-                path,
-                entry.mode,
-                entry.skip_worktree,
-                entry.mode == _SYMLINK_MODE and symlink_placeholders,
-                budget,
-            ),
-            budget=budget,
-            step=f"capture tracked repository entry {path}",
-        )
-        if kind == "preserve":
-            desired[path] = entry
-            continue
-        if kind == "replacement":
-            assert detail is not None
-            replacement_ancestors.add(detail)
-            continue
-        if kind in {"missing", "directory"}:
-            continue
-        assert kind == "content" and captured is not None
-        mode, content = captured
-        object_id = _hash_blob(repo_path, content, environment=environment)
-        desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
+        desired[path] = entry
+
+    files = [entry for entry in tracked.values() if entry.mode != _GITLINK_MODE]
+    for start in range(0, len(files), _TRACKED_BATCH_SIZE):
+        batch = files[start : start + _TRACKED_BATCH_SIZE]
+        with tempfile.TemporaryDirectory(prefix="ticket-automation-blobs-") as root:
+            spool = Path(root)
+            preserved, captured, replacements = run_inspection_worker(
+                _capture_tracked_batch_local,
+                (repo_path, batch, symlink_placeholders, spool, budget),
+                budget=budget,
+                step=f"capture tracked entries {batch[0].path!r} through {batch[-1].path!r}",
+            )
+            desired.update((entry.path, entry) for entry in preserved)
+            replacement_ancestors.update(replacements)
+            desired.update(_hash_captured_files(spool, captured, environment, budget))
 
     for path in sorted(replacement_ancestors & set(untracked_paths)):
         mode, content = run_inspection_worker(
@@ -557,6 +538,70 @@ def _physical_tracked_entries(
         object_id = _hash_blob(repo_path, content, environment=environment)
         desired[path] = _IndexEntry(mode=mode, object_id=object_id, path=path)
     return desired
+
+
+def _capture_tracked_batch_local(
+    repo_path: Path,
+    entries: Sequence[_IndexEntry],
+    symlink_placeholders: bool,
+    spool: Path,
+    budget: InspectionBudget,
+) -> tuple[list[_IndexEntry], list[tuple[str, str]], set[str]]:
+    preserved: list[_IndexEntry] = []
+    captured: list[tuple[str, str]] = []
+    replacements: set[str] = set()
+    for entry in entries:
+        if entry.mode not in {_REGULAR_MODE, _EXECUTABLE_MODE, _SYMLINK_MODE}:
+            raise GitCommandError(
+                f"Cannot capture tracked entry {entry.path!r} with unsupported Git mode "
+                f"{entry.mode}."
+            )
+        kind, ancestor, blob = _capture_tracked_entry_local(
+            repo_path,
+            entry.path,
+            entry.mode,
+            entry.skip_worktree,
+            entry.mode == _SYMLINK_MODE and symlink_placeholders,
+            budget,
+        )
+        if kind == "preserve":
+            preserved.append(entry)
+        elif kind == "replacement":
+            assert ancestor is not None
+            replacements.add(ancestor)
+        elif kind == "content":
+            assert blob is not None
+            mode, content = blob
+            # Hash only the bytes we checked. Git must never reopen the live path.
+            (spool / str(len(captured))).write_bytes(content)
+            captured.append((entry.path, mode))
+    return preserved, captured, replacements
+
+
+def _hash_captured_files(
+    spool: Path,
+    captured: Sequence[tuple[str, str]],
+    environment: Mapping[str, str],
+    budget: InspectionBudget,
+) -> dict[str, _IndexEntry]:
+    if not captured:
+        return {}
+    blob_names = [str(index) for index in range(len(captured))]
+    result = _run_git(
+        spool,
+        ("hash-object", "-w", "--no-filters", "--", *blob_names),
+        environment=environment,
+        budget=budget,
+    )
+    object_ids = result.stdout.decode("ascii", errors="replace").splitlines()
+    if len(object_ids) != len(captured) or not all(
+        _OBJECT_ID_RE.fullmatch(value) for value in object_ids
+    ):
+        raise GitCommandError("Git hash-object returned invalid batch results.")
+    return {
+        path: _IndexEntry(mode=mode, object_id=object_id, path=path)
+        for (path, mode), object_id in zip(captured, object_ids, strict=True)
+    }
 
 
 def _inspect_repository_path(
@@ -1354,6 +1399,19 @@ def _current_attribute_sources(
 ) -> tuple[_AttributeSource, ...]:
     sources: list[_AttributeSource] = []
     alternate_tree = environment.get("GIT_ATTR_SOURCE")
+    relative_paths = () if alternate_tree else _repository_attribute_paths(path)
+    external = _external_attribute_paths(
+        repo_path, environment=environment, budget=budget
+    )
+    candidates = tuple(repo_path / relative for relative in relative_paths) + tuple(
+        candidate for _, candidate in external
+    )
+    contents = run_inspection_worker(
+        _read_optional_attribute_sources_local,
+        (candidates, budget),
+        budget=budget,
+        step=f"inspect Git attribute sources for {path!r}",
+    )
     if alternate_tree:
         sources.extend(
             _baseline_attribute_sources(
@@ -1365,10 +1423,10 @@ def _current_attribute_sources(
             )
         )
     else:
-        index = _tracked_entries(repo_path, environment=environment)
-        for relative_path in _repository_attribute_paths(path):
+        index = _tracked_entries(repo_path, environment=environment, budget=budget)
+        for relative_path in relative_paths:
             candidate = repo_path / Path(relative_path)
-            source = _read_optional_attribute_source(candidate, budget=budget)
+            source = contents[candidate]
             if source is None:
                 entry = index.get(relative_path)
                 if entry is not None:
@@ -1392,11 +1450,8 @@ def _current_attribute_sources(
                     )
                 )
 
-    for source_type, candidate in _external_attribute_paths(
-        repo_path,
-        environment=environment,
-    ):
-        source = _read_optional_attribute_source(candidate, budget=budget)
+    for source_type, candidate in external:
+        source = contents[candidate]
         if source is not None:
             sources.append(
                 _AttributeSource(
@@ -1421,12 +1476,14 @@ def _external_attribute_paths(
     repo_path: Path,
     *,
     environment: Mapping[str, str],
+    budget: InspectionBudget,
 ) -> tuple[tuple[str, Path], ...]:
     paths: list[tuple[str, Path]] = []
     info_result = _run_git(
         repo_path,
         ("rev-parse", "--path-format=absolute", "--git-path", "info/attributes"),
         environment=environment,
+        budget=budget,
     )
     paths.append(
         (
@@ -1444,6 +1501,7 @@ def _external_attribute_paths(
             repo_path,
             ("var", variable),
             environment=environment,
+            budget=budget,
             accepted_returncodes=(0, 1),
         )
         if result.returncode == 0:
@@ -1462,15 +1520,14 @@ def _single_git_path(output: bytes, description: str) -> Path:
     return Path(os.fsdecode(encoded))
 
 
-def _read_optional_attribute_source(
-    path: Path, *, budget: InspectionBudget
-) -> bytes | None:
-    return run_inspection_worker(
-        _read_optional_attribute_source_local,
-        (path, budget),
-        budget=budget,
-        step=f"read Git attribute source {path}",
-    )
+def _read_optional_attribute_sources_local(
+    candidates: Sequence[Path], budget: InspectionBudget
+) -> dict[Path, bytes | None]:
+    contents: dict[Path, bytes | None] = {}
+    for path in candidates:
+        budget.check(f"read Git attribute source {path}")
+        contents[path] = _read_optional_attribute_source_local(path, budget)
+    return contents
 
 
 def _read_optional_attribute_source_local(

@@ -51,6 +51,42 @@ def _capture(repository: Path, baseline: str, destination: Path):
     )
 
 
+@pytest.mark.skipif(GIT is None, reason="git executable is required")
+def test_tracked_diff_captures_and_hashes_in_batches(tmp_path, monkeypatch):
+    repository = create_git_repo(tmp_path / "repo")
+    for name in ("0", "1", "space in name", "z"):
+        (repository / name).write_bytes(b"original " + name.encode())
+    run_git(repository, "add", ".")
+    run_git(repository, "commit", "-m", "tracked files spanning batches")
+    baseline = run_git(repository, "rev-parse", "HEAD")
+    for name in ("0", "space in name", "z"):
+        (repository / name).write_bytes(b"\x00changed\r\n" + name.encode())
+
+    monkeypatch.setattr(audit_module, "_TRACKED_BATCH_SIZE", 2)
+    worker = audit_module.run_inspection_worker
+    command = audit_module.run_inspection_command
+    worker_calls = []
+    hash_calls = []
+
+    def observe_worker(function, args, **kwargs):
+        worker_calls.append(function)
+        return worker(function, args, **kwargs)
+
+    def observe_command(argv, **kwargs):
+        if argv[1] == "hash-object":
+            hash_calls.append(argv)
+        return command(argv, **kwargs)
+
+    monkeypatch.setattr(audit_module, "run_inspection_worker", observe_worker)
+    monkeypatch.setattr(audit_module, "run_inspection_command", observe_command)
+    patch = audit_module.physical_tracked_diff(GitRepository(repository), baseline)
+
+    assert patch == _git_bytes(
+        repository, "diff", "--binary", "--full-index", "--no-renames", baseline, "--"
+    )
+    assert len(worker_calls) == len(hash_calls) == 3
+
+
 def test_final_patch_adapter_uses_the_handoff_shared_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

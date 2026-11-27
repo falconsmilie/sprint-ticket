@@ -41,6 +41,7 @@ from ticket_automation.models import (
     StopCategory,
     WorkflowState,
 )
+from ticket_automation.presentation import lifecycle as console_lifecycle
 from ticket_automation.run_ownership import RunOwnership
 from ticket_automation.runs import RUN_RECORD_FILE, load_run_record, save_run_record
 from ticket_automation.workflow import LifecycleController
@@ -437,7 +438,9 @@ class MinimalOnlyPublisher:
         self.minimal_calls += 1
 
 
-def test_inspection_timeout_stops_owned_lifecycle_without_normal_report(tmp_path):
+def test_inspection_timeout_stops_owned_lifecycle_without_normal_report(
+    tmp_path, monkeypatch
+):
     workspace = build_lifecycle_workspace(tmp_path)
     snapshot = create_test_run_snapshot(
         workspace.config,
@@ -468,6 +471,18 @@ def test_inspection_timeout_stops_owned_lifecycle_without_normal_report(tmp_path
     assert "stage safety inspection" in result.run_record.stop_reason.message
     assert publisher.normal_calls == 0
     assert publisher.minimal_calls == 1
+
+    def unexpected_inspection(*args, **kwargs):
+        pytest.fail(
+            "An incomplete repository inspection must not be repeated for display"
+        )
+
+    monkeypatch.setattr(
+        console_lifecycle, "collect_report_context", unexpected_inspection
+    )
+    summary = console_lifecycle.format_lifecycle_result(result)
+    assert "Repository state unknown" in summary
+    assert result.run_record.stop_reason.message in summary
 
 
 def test_handler_exception_uses_conservative_controller_failure_outcome(tmp_path):

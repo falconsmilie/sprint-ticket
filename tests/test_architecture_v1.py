@@ -64,6 +64,7 @@ from ticket_automation.models import (
     StopReason,
     WorkflowState,
 )
+from ticket_automation.presentation import lifecycle as console_lifecycle
 from ticket_automation.presentation.reporting import run_report_stage
 from ticket_automation.review import run_review_stage
 from ticket_automation.runs import load_run_record, save_run_record
@@ -553,6 +554,16 @@ def test_reporting_renders_without_changing_controller_state(tmp_path, monkeypat
     after = load_run_record(result.run_dir / "run.json")
     assert report.run_record == before
     assert after == before
+
+    def unexpected_inspection(*args, **kwargs):
+        pytest.fail("The console should reuse the published report")
+
+    monkeypatch.setattr(
+        console_lifecycle, "collect_report_context", unexpected_inspection
+    )
+    summary = console_lifecycle.format_lifecycle_result(result)
+    assert "READY FOR HUMAN REVIEW" in summary
+    assert "HEAD unchanged" in summary
 
 
 @pytest.mark.skipif(GIT is None, reason="git executable is required")
