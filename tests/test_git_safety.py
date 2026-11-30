@@ -282,10 +282,16 @@ def test_oversized_untracked_regular_file_fails_closed(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation is unavailable")
-def test_untracked_fifo_is_rejected_before_open(tmp_path):
+def test_untracked_fifo_is_rejected_before_open(monkeypatch, tmp_path):
     repository = GitRepository(create_git_repo(tmp_path / "repo"))
     fifo = repository.path / "workspace.fifo"
     os.mkfifo(fifo)
+    # Git never enumerates FIFOs, so one reaches inspection only when it
+    # replaces a path Git has already listed. Model that listing here.
+    assert repository.untracked_files() == ()
+    monkeypatch.setattr(
+        GitRepository, "untracked_files", lambda self: ("workspace.fifo",)
+    )
 
     snapshot = WorkspaceSnapshot.capture(repository)
 
@@ -374,11 +380,11 @@ def test_regular_file_replacement_during_open_is_rejected(monkeypatch, tmp_path)
     replacement.write_text("same content\n", encoding="utf-8")
     original_open = os.open
 
-    def replacing_open(path, flags, *args):
+    def replacing_open(path, flags, *args, **kwargs):
         if path == entry:
             entry.unlink()
             replacement.replace(entry)
-        return original_open(path, flags, *args)
+        return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", replacing_open)
 
@@ -422,9 +428,9 @@ def test_regular_file_replacement_while_reading_is_rejected(
     def is_entry_path(path):
         return os.path.normcase(os.path.abspath(path)) == entry_path
 
-    def controlled_open(path, flags, *args):
+    def controlled_open(path, flags, *args, **kwargs):
         nonlocal entry_descriptor
-        descriptor = original_open(path, flags, *args)
+        descriptor = original_open(path, flags, *args, **kwargs)
         if is_entry_path(path):
             entry_descriptor = descriptor
         return descriptor

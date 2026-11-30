@@ -84,9 +84,16 @@ def test_git_clean_autocrlf_checkout_passes_while_physical_drift_is_detected(
     tmp_path,
 ):
     repo = create_git_repo(tmp_path / "repo")
-    tracked = repo / "file.txt"
+    tracked = repo / "converted.txt"
+    # Commit explicit LF bytes and let Git perform the CRLF conversion, so the
+    # checkout is Git-clean on every platform rather than only stat-dirty.
+    tracked.write_bytes(b"initial\n")
+    run_git(repo, "add", "converted.txt")
+    run_git(repo, "commit", "-m", "add LF blob")
     run_git(repo, "config", "core.autocrlf", "true")
-    tracked.write_bytes(b"initial\r\n")
+    tracked.unlink()
+    run_git(repo, "checkout", "--", "converted.txt")
+    assert tracked.read_bytes() == b"initial\r\n"
     assert run_git(repo, "status", "--porcelain=v1") == ""
 
     crlf_snapshot = WorkspaceSnapshot.capture(GitRepository(repo))

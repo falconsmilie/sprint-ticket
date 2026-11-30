@@ -17,8 +17,9 @@ The patch is generated relative to the run's recorded baseline and covers:
   symbolic links.
 
 Rename detection is disabled, so a rename may appear as a deletion and an
-addition. Ignored files, Git history and refs, timestamps, ownership, arbitrary
-filesystem metadata, and environment state are outside the artifact contract.
+addition. Ignored files, untracked special entries that Git does not list, Git
+history and refs, timestamps, ownership, arbitrary filesystem metadata, and
+environment state are outside the artifact contract.
 
 Tracked worktree files are read as physical bytes and hashed with Git filters
 disabled into a temporary object directory and index outside the target
@@ -76,8 +77,15 @@ placeholder bytes are captured as the new link target without a silent
 symlink-to-regular mode change.
 
 Capture also fails explicitly for changed gitlinks/submodules, unmerged index
-entries, filesystem special entries, incomplete Git output, access errors, or
-publication/ownership failures. A capture failure prevents `READY_FOR_HUMAN`.
+entries, incomplete Git output, access errors, or publication/ownership
+failures. It fails in the same way when a tracked path, a path Git lists as
+untracked, or a parent of either is a filesystem special entry (a FIFO, socket,
+or device). A capture failure prevents `READY_FOR_HUMAN`.
+
+Git does not list untracked special entries at all. One that exists only in the
+worktree is therefore outside the artifact contract in the same way as an
+ignored file: it is never opened, and it appears in neither the patch nor the
+workspace identity.
 
 ## Controlled replay
 
