@@ -55,6 +55,7 @@ from ticket_automation.implementation import run_implementation_stage
 from ticket_automation.infrastructure.final_patch import FileSystemFinalPatchCapture
 from ticket_automation.inspection import InspectionFailure
 from ticket_automation.models import AttemptPhase, StopCategory, WorkflowState
+from ticket_automation.presentation.lifecycle import format_lifecycle_result
 from ticket_automation.presentation.reporting import (
     collect_report_context,
     generate_terminal_report_best_effort,
@@ -521,6 +522,15 @@ def test_non_utf8_and_binary_handoff_reports_exact_patch_reference(
     monkeypatch,
 ):
     workspace = build_lifecycle_workspace(tmp_path)
+    repo = workspace.repository
+    converted = repo / "converted.txt"
+    converted.write_bytes(b"untouched\n")
+    run_git(repo, "add", "converted.txt")
+    run_git(repo, "commit", "-m", "add LF text")
+    run_git(repo, "config", "core.autocrlf", "true")
+    converted.unlink()
+    run_git(repo, "checkout", "--", "converted.txt")
+    assert converted.read_bytes() == b"untouched\r\n"
     codex_runner = configure_fake_codex_actions(
         monkeypatch,
         tmp_path,
@@ -542,13 +552,18 @@ def test_non_utf8_and_binary_handoff_reports_exact_patch_reference(
     before = final_patch.read_bytes()
     digest = hashlib.sha256(before).hexdigest()
     assert b"GIT binary patch" in before
+    assert b"diff --git a/converted.txt b/converted.txt" in before
     with pytest.raises(UnicodeDecodeError):
         before.decode("utf-8")
 
     report = (result.run_dir / "report.md").read_text(encoding="utf-8")
     assert f"SHA-256 `{digest}`, {len(before)} bytes" in report
     assert "[final.patch](final.patch)" in report
-    assert "Diff line counts: +1 / -1" in report
+    assert result.report_result is not None
+    assert set(result.report_result.changed_files or ()) == {"file.txt", "payload.bin"}
+    assert "Changed files: 2" in report
+    assert "Files changed\n  2\n" in format_lifecycle_result(result)
+    assert "Patch line counts: +2 / -2" in report
 
     run_report_stage(result.run_dir)
     assert generate_terminal_report_best_effort(result.run_dir) == (

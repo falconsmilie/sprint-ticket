@@ -37,9 +37,9 @@ def format_lifecycle_result(result: LifecycleResult) -> str:
         *_baseline_verification_lines(context),
         "",
         "Files changed",
-        f"  {_changed_file_count(context, result)}",
+        f"  {context.controller.changed_file_count if context else 'not available'}",
         "",
-        "Diff",
+        "Patch line counts",
         f"  {_diff_line_summary(context, result)}",
         "",
         "Verification:",
@@ -105,14 +105,6 @@ def _safe_report_context(result: LifecycleResult) -> ReportViewModel | None:
         ValueError,
     ):
         return None
-
-
-def _changed_file_count(context, result: LifecycleResult) -> int | str:
-    if context is not None:
-        return len(context.controller.changed_files)
-    if result.implementation_result is not None:
-        return len(result.implementation_result.changed_files)
-    return "not available"
 
 
 def _diff_line_summary(context, result: LifecycleResult) -> str:

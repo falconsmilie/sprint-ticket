@@ -28,7 +28,7 @@ class ReportPublication(Protocol):
     outcome: StageOutcome
     final_patch_path: Path
     final_report_path: Path
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...] | None
     additions: int
     deletions: int
     git_safety: GitSafetyPublication

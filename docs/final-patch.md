@@ -141,6 +141,11 @@ trusted drivers, so inspection itself cannot execute those helpers.
 
 ## Human reporting
 
+The console and Markdown report count the distinct paths Git lists as changed
+from the run's baseline, including non-ignored untracked files. A clean CRLF
+checkout can therefore contribute lines to the byte-exact patch while adding
+zero changed files to the summary.
+
 `report.md` links to the same `final.patch` and renders its exact SHA-256 and
 size. Addition/deletion counts are derived from textual `@@` hunks only, so Git
 binary payload lines are not reported as source lines. No display conversion is

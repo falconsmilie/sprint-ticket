@@ -110,7 +110,7 @@ class AttemptReportView:
 @dataclass(frozen=True)
 class ControllerReportView:
     attempts: tuple[AttemptReportView, ...]
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...] | None
     diff_stats: str
     additions: int
     deletions: int
@@ -127,6 +127,12 @@ class ControllerReportView:
     final_patch_sha256: str | None
     final_patch_size_bytes: int | None
     final_report_path: str
+
+    @property
+    def changed_file_count(self) -> int | str:
+        if self.changed_files is None:
+            return "not available"
+        return len(self.changed_files)
 
 
 @dataclass(frozen=True)
@@ -150,7 +156,7 @@ class ReportStageResult:
     outcome: StageOutcome
     final_patch_path: Path
     final_report_path: Path
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...] | None
     additions: int
     deletions: int
     git_safety: GitSafetyStatus
@@ -413,7 +419,7 @@ def collect_report_context(
         for item in attempts
         if item.correction_ticket is not None
     )
-    changed_files = _changed_files_or_empty(repository, run_record)
+    changed_files = _git_changed_files(repository, run_record)
     diff_stats = _diff_stats_or_empty(repository, run_record)
     safety = inspect_git_safety(run_record, repository=repository)
     try:
@@ -488,8 +494,8 @@ def render_final_report(context: ReportViewModel) -> str:
         f"- Branch unchanged: {_yes_no(safety.branch_ok)}",
         f"- HEAD unchanged: {_yes_no(safety.head_ok)}",
         f"- Staging empty: {_yes_no(safety.staging_ok)}",
-        f"- Changed files: {len(controller.changed_files)}",
-        f"- Diff line counts: +{controller.additions} / -{controller.deletions}",
+        f"- Changed files: {controller.changed_file_count}",
+        f"- Patch line counts: +{controller.additions} / -{controller.deletions}",
         f"- Final patch: [{controller.final_patch_path}]({controller.final_patch_path})",
         "",
         "## Attempts",
@@ -771,13 +777,14 @@ def _diff_or_empty(repository: GitRepository, record: RunRecord) -> bytes:
         return b""
 
 
-def _changed_files_or_empty(
+def _git_changed_files(
     repository: GitRepository, record: RunRecord
-) -> tuple[str, ...]:
+) -> tuple[str, ...] | None:
     try:
-        return changed_files_including_untracked(repository, record.baseline_sha)
+        tracked = repository.changed_files(record.baseline_sha)
+        return tuple(dict.fromkeys((*tracked, *repository.untracked_files())))
     except (GitCommandError, OSError, ValueError):
-        return ()
+        return None
 
 
 def _diff_stats_or_empty(repository: GitRepository, record: RunRecord) -> str:
