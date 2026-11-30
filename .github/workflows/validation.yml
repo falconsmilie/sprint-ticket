@@ -11,7 +11,8 @@ jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Windows starts fresh processes for Git and repository inspection throughout the suite.
+    timeout-minutes: ${{ matrix.os == 'windows-2022' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +41,7 @@ jobs:
       - name: Verify dependency consistency
         run: python -m pip check
       - name: Run full offline suite (including architecture and provider contracts)
-        run: python -m pytest -ra
+        run: python -m pytest -ra --durations=20
       - name: Lint
         run: python -m ruff check .
       - name: Check formatting
